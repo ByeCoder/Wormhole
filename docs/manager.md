@@ -34,8 +34,9 @@ script) the menu and the questions are numbered and read as lines.
 | **2** Status and addresses | what runs on this server, its addresses and the panel's address |
 | **3** to **8** Web panel | install the panel here, make a login link, set the admin password, change the domain or IP and its certificate (Let's Encrypt, or the files of one you have), change the panel's port, remove the panel |
 | **9**, **10** Agent | connect this server to a panel with a join code, or disconnect it |
-| **11** Live logs | follow the panel's or the agent's log |
-| **12** Uninstall Wormhole | stops and removes what it installed |
+| **11** Network tuning | applies BBR, `fq`, 32 MiB socket buffers and MTU probing in `/etc/sysctl.d/90-wormhole.conf`, or turns them off and puts the old values back |
+| **12** Live logs | follow the panel's or the agent's log |
+| **13** Uninstall Wormhole | stops and removes what it installed |
 
 If GitHub limits your downloads (many servers behind one address), set `GITHUB_TOKEN` to any
 personal access token before running the script: it is used only to lift that limit.
@@ -43,9 +44,13 @@ personal access token before running the script: it is used only to lift that li
 Other ways to install:
 
 ```bash
-wormhole-manager install --version v1.0.0        # a specific release
-wormhole-manager install --binary ./wormhole        # a binary you built yourself
+wormhole-manager install --version v1.3.0                       # a specific release
+wormhole-manager install --file ./wormhole-v1.3.0-x86_64-linux.tar.gz   # without GitHub (offline.md)
+wormhole-manager install --binary ./wormhole                    # a binary you built yourself
 ```
+
+When a server cannot reach GitHub at all, copy the release archive (`wormhole-v1.3.0-*-linux.tar.gz`
+with its `.sha256` and `.sig`) to it and pass `--file`; see [Without GitHub](offline.md).
 
 ## The usual path
 
@@ -62,8 +67,8 @@ wormhole-manager install --binary ./wormhole        # a binary you built yoursel
 The menu and the commands do the same things:
 
 ```bash
-wormhole-manager install [--version vX.Y.Z] [--binary PATH]   # Wormhole (and the panel program)
-wormhole-manager update [--version vX.Y.Z]                    # a new release; what runs is restarted
+wormhole-manager install [--version vX.Y.Z] [--file ARCHIVE] [--binary PATH]   # Wormhole (and the panel program)
+wormhole-manager update [--version vX.Y.Z] [--file ARCHIVE]                    # a new release; what runs is restarted
 wormhole-manager uninstall [--yes]                            # --yes also deletes the configs
 
 wormhole-manager panel install [--port N] [--host H] [--name NAME]   # the panel on this server: address, certificate, a login link; asks what to call this server (default: its host name)
@@ -77,8 +82,9 @@ wormhole-manager panel port [N]                        # the port the panel open
 wormhole-manager panel heal                            # a certificate for this server's new IP address (a timer runs it)
 wormhole-manager panel uninstall [--yes]
 
-wormhole-manager --agent kz1_... [--yes]               # connect this server to a panel (the code is from the panel)
+wormhole-manager --agent kz1_... [--yes] [--file ARCHIVE]  # connect this server to a panel (the code is from the panel)
 wormhole-manager agent status | logs | remove
+wormhole-manager tune [on | off | status]              # Linux sysctl tuning (BBR, 32 MiB socket buffers)
 wormhole-manager status                                # what runs here and this server's addresses
 ```
 
@@ -128,6 +134,25 @@ programs. It lists what it will remove and asks once, then asks whether the tunn
 the panel's data (tokens, servers, certificate) go too; `--yes` answers yes to everything. A
 server that is connected to a panel keeps showing there as offline until you remove it in the
 panel. `agent remove` removes only the agent.
+
+## Network tuning
+
+On Linux, `install` and `update` write `/etc/sysctl.d/90-wormhole.conf` and apply it right away
+(unless `WORMHOLE_NO_TUNE=1` is set, or you turned tuning off earlier with `wormhole-manager tune off`,
+which leaves `/etc/wormhole/no-tune`):
+
+- **BBR and `fq`** (`net.core.default_qdisc = fq`, `net.ipv4.tcp_congestion_control = bbr`), when
+  the kernel has `tcp_bbr` (or its module can be loaded).
+- **32 MiB socket buffer caps** (`rmem_max`, `wmem_max`, `tcp_rmem`, `tcp_wmem`), raised only when
+  the server's current limit is smaller — a larger setting of your own is never lowered.
+- **Bigger backlog, fast-open and MTU probing** (`netdev_max_backlog`, `somaxconn`, `tcp_fastopen = 3`,
+  `tcp_mtu_probing = 1`, `tcp_slow_start_after_idle = 0`).
+
+Before changing anything, the previous values are saved once in `/etc/wormhole/sysctl-before.conf`.
+`wormhole-manager tune status` prints each key; `wormhole-manager tune off` removes
+`90-wormhole.conf`, puts the saved values back, and remembers not to tune again on future updates
+until `wormhole-manager tune on`. Inside an unprivileged container where `/proc/sys/net` is
+read-only, tuning is skipped quietly.
 
 ## Logs
 

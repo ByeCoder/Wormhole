@@ -33,7 +33,8 @@ pub(crate) fn bind_udp_socket(
 ) -> std::io::Result<tokio::net::UdpSocket> {
     carrier::bind_udp(addr, buffer, None)
 }
-mod fec;
+#[doc(hidden)] // public for the fuzz targets and tests/robustness.rs
+pub mod fec;
 pub mod protect;
 
 use std::collections::{HashMap, VecDeque};
@@ -372,6 +373,13 @@ struct Sender {
     remote: Option<SocketAddr>,
     /// Bytes of the next packet sent that are a resend or parity.
     resend: usize,
+    /// Set while the driver runs KCP: packets are held and go out together, in one system
+    /// call where the socket can ([`SendBatch`]).
+    batching: bool,
+    /// Held packets, back to back, with each one's length and its resent bytes.
+    held: Vec<u8>,
+    held_lens: Vec<usize>,
+    held_resend: Vec<usize>,
 }
 
 impl Sender {
@@ -403,13 +411,26 @@ impl Sender {
             },
             socket,
             resend: 0,
+            batching: false,
+            held: Vec::new(),
+            held_lens: Vec::new(),
+            held_resend: Vec::new(),
         })
     }
 
-    /// Seals and sends `plain`.
+    /// Seals and sends `plain` (or holds it, in a batch).
     fn send_plain(&mut self) {
         self.protection
             .seal(&mut self.nonces, &self.plain, &mut self.sealed);
+        if self.batching && self.socket.sends_in_batches() {
+            self.held.extend_from_slice(&self.sealed);
+            self.held_lens.push(self.sealed.len());
+            self.held_resend.push(std::mem::take(&mut self.resend));
+            if self.held_lens.len() >= HELD_PACKETS {
+                self.send_held();
+            }
+            return;
+        }
         let sent = match self.peer {
             Some(peer) => self
                 .socket
@@ -428,6 +449,28 @@ impl Sender {
                 wire::meter().resent(path, resend.min(n));
             }
         }
+    }
+
+    /// Sends the held packets, in as few system calls as the socket allows.
+    fn send_held(&mut self) {
+        if self.held_lens.is_empty() {
+            return;
+        }
+        let sent =
+            self.socket
+                .try_send_many(&self.held, &self.held_lens, self.peer, &mut self.scratch);
+        if let Some(peer) = self.peer.or(self.remote) {
+            let path = Path::new(Leg::Link, peer);
+            for (&len, &resend) in self.held_lens.iter().zip(&self.held_resend).take(sent) {
+                wire::meter().sent(path, len);
+                if resend > 0 {
+                    wire::meter().resent(path, resend.min(len));
+                }
+            }
+        }
+        self.held.clear();
+        self.held_lens.clear();
+        self.held_resend.clear();
     }
 
     fn send(&mut self, kind: u8, body: &[u8]) {
@@ -540,6 +583,30 @@ impl Sender {
         self.plain.push(index);
         self.plain.extend_from_slice(shard);
         self.send_plain();
+    }
+}
+
+/// Packets a [`Sender`] holds in a batch before it sends them anyway.
+const HELD_PACKETS: usize = 64;
+
+/// Holds what the [`Sender`] sends while it lives, and sends it all when dropped: KCP's
+/// update and flush emit a window's worth of packets one at a time, which then go out in
+/// a few system calls instead of one each. Nothing awaits while a batch is open, so
+/// nothing is held for longer than the driver's own work on it.
+struct SendBatch<'a>(&'a Mutex<Sender>);
+
+impl<'a> SendBatch<'a> {
+    fn begin(sender: &'a Mutex<Sender>) -> Self {
+        lock(sender).batching = true;
+        Self(sender)
+    }
+}
+
+impl Drop for SendBatch<'_> {
+    fn drop(&mut self) {
+        let mut sender = lock(self.0);
+        sender.batching = false;
+        sender.send_held();
     }
 }
 
@@ -1168,44 +1235,52 @@ impl Driver {
             self.kcp.send(&[MSG_OPEN]).map_err(kcp_error)?;
             self.kcp.flush().map_err(kcp_error)?;
         }
+        let sender = self.sender.clone();
         loop {
-            let now = Instant::now();
-            self.kcp.update(self.ms(now)).map_err(kcp_error)?;
-            self.pump_send()?;
-            self.pump_recv(false)?;
-            if now - self.last_heard >= silent_limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "kcp peer went silent",
-                ));
-            }
-            if self.kcp.is_dead_link() {
-                self.control(PACKET_CLOSE);
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "kcp peer stopped acking",
-                ));
-            }
-            lock(&self.sender).close_fec_group(now);
-            if now - self.last_ping >= ping_every {
-                self.control(PACKET_PING);
-                self.last_ping = now;
-            }
-            if self.finished() {
-                // Ack what came last, then let the peer go.
-                self.kcp.flush_ack().map_err(kcp_error)?;
-                self.control(PACKET_CLOSE);
-                return Ok(());
-            }
-            let update = now + Duration::from_millis(self.kcp.check(self.ms(now)).into());
-            let mut wake = update
-                .min(self.last_ping + ping_every)
-                .min(self.last_heard + silent_limit);
-            if let Some(deadline) = lock(&self.sender).fec_deadline() {
-                wake = wake.min(deadline);
-            }
+            let wake = {
+                // What KCP sends in this round goes out together when the batch ends,
+                // before the driver waits again (and on every return).
+                let _batch = SendBatch::begin(&sender);
+                let now = Instant::now();
+                self.kcp.update(self.ms(now)).map_err(kcp_error)?;
+                self.pump_send()?;
+                self.pump_recv(false)?;
+                if now - self.last_heard >= silent_limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "kcp peer went silent",
+                    ));
+                }
+                if self.kcp.is_dead_link() {
+                    self.control(PACKET_CLOSE);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "kcp peer stopped acking",
+                    ));
+                }
+                lock(&self.sender).close_fec_group(now);
+                if now - self.last_ping >= ping_every {
+                    self.control(PACKET_PING);
+                    self.last_ping = now;
+                }
+                if self.finished() {
+                    // Ack what came last, then let the peer go.
+                    self.kcp.flush_ack().map_err(kcp_error)?;
+                    self.control(PACKET_CLOSE);
+                    return Ok(());
+                }
+                let update = now + Duration::from_millis(self.kcp.check(self.ms(now)).into());
+                let mut wake = update
+                    .min(self.last_ping + ping_every)
+                    .min(self.last_heard + silent_limit);
+                if let Some(deadline) = lock(&self.sender).fec_deadline() {
+                    wake = wake.min(deadline);
+                }
+                wake
+            };
             tokio::select! {
                 packet = self.inbound.next(self.conv) => {
+                    let _batch = SendBatch::begin(&sender);
                     if self.on_packet(&packet?)? {
                         return Ok(());
                     }
@@ -1581,12 +1656,29 @@ async fn demultiplex(
         return;
     };
     let mut buf = vec![0u8; 65_536];
+    let mut receiver = crate::recv_batch::Receiver::new();
+    // The opened packets one read brought, with their senders.
+    let mut opened: Vec<(Bytes, SocketAddr)> = Vec::new();
     // Invalid packets must not keep this loop from yielding to the runtime forever.
     let mut budget = 0u32;
+    let paqet = socket.is_paqet();
     loop {
-        let (n, peer) = tokio::select! {
-            received = socket.recv_from(&mut buf) => match received {
-                Ok(r) => r,
+        opened.clear();
+        let read = socket.recv_many(&mut receiver, &mut buf, |packet, peer| {
+            let path = Path::new(Leg::Link, peer);
+            if paqet {
+                wire::meter().received_tcp(path, packet.len());
+            } else {
+                wire::meter().received(path, packet.len());
+            }
+            // Not made with the token: no answer, as from a closed port.
+            if let Some(plain) = settings.protection.open(packet) {
+                opened.push((Bytes::copy_from_slice(plain), peer));
+            }
+        });
+        tokio::select! {
+            received = read => match received {
+                Ok(()) => {}
                 Err(e) if is_icmp_error(&e) => continue,
                 Err(e) => {
                     debug!(error = %e, "kcp listener socket failed");
@@ -1597,64 +1689,80 @@ async fn demultiplex(
                 conns.remove(&key);
                 continue;
             }
-        };
+        }
         budget += 1;
         if budget >= 256 {
             budget = 0;
             tokio::task::yield_now().await;
         }
-        let path = Path::new(Leg::Link, peer);
-        if socket.is_paqet() {
-            wire::meter().received_tcp(path, n);
-        } else {
-            wire::meter().received(path, n);
+        for (plain, peer) in opened.drain(..) {
+            demultiplex_one(
+                plain,
+                peer,
+                &socket,
+                &settings,
+                &mut conns,
+                &mut replies,
+                &accepted,
+                &ended_tx,
+            );
         }
-        let Some(plain) = settings.protection.open(&mut buf[..n]) else {
-            // Not made with the token: no answer, as from a closed port.
-            continue;
-        };
-        let Some(conv) = conv_of(plain) else {
-            continue;
-        };
-        let key = (peer, conv);
-        if let Some(tx) = conns.get(&key) {
-            match tx.try_send(Bytes::copy_from_slice(plain)) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    conns.remove(&key);
-                }
-            }
-        }
-        if !opens_conversation(plain) {
-            if from_earlier_conversation(plain) {
-                replies.peer = Some(peer);
-                replies.control(PACKET_CLOSE, conv);
-            }
-            continue;
-        }
-        if conns.len() >= MAX_CONVERSATIONS {
-            continue;
-        }
-        let Ok(permit) = accepted.try_reserve() else {
-            continue;
-        };
-        let (tx, rx) = mpsc::channel(CONN_QUEUE);
-        let started = Driver::start(
-            conv,
-            socket.clone(),
-            Some(peer),
-            Inbound::Listener(rx),
-            &settings,
-            Some((ended_tx.clone(), key)),
-        );
-        let Ok((stream, driver)) = started else {
-            continue;
-        };
-        let _ = tx.try_send(Bytes::copy_from_slice(plain));
-        conns.insert(key, tx);
-        tokio::spawn(driver.run(false));
-        permit.send((stream, peer));
     }
+}
+
+/// Hands an opened packet from `peer` to its conversation, or starts one for it.
+#[allow(clippy::too_many_arguments)]
+fn demultiplex_one(
+    plain: Bytes,
+    peer: SocketAddr,
+    socket: &PacketSocket,
+    settings: &ConnSettings,
+    conns: &mut HashMap<ConnKey, mpsc::Sender<Bytes>>,
+    replies: &mut Sender,
+    accepted: &mpsc::Sender<(KcpStream, SocketAddr)>,
+    ended_tx: &mpsc::UnboundedSender<ConnKey>,
+) {
+    let Some(conv) = conv_of(&plain) else {
+        return;
+    };
+    let key = (peer, conv);
+    if let Some(tx) = conns.get(&key) {
+        match tx.try_send(plain.clone()) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => return,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                conns.remove(&key);
+            }
+        }
+    }
+    if !opens_conversation(&plain) {
+        if from_earlier_conversation(&plain) {
+            replies.peer = Some(peer);
+            replies.control(PACKET_CLOSE, conv);
+        }
+        return;
+    }
+    if conns.len() >= MAX_CONVERSATIONS {
+        return;
+    }
+    let Ok(permit) = accepted.try_reserve() else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel(CONN_QUEUE);
+    let started = Driver::start(
+        conv,
+        socket.clone(),
+        Some(peer),
+        Inbound::Listener(rx),
+        settings,
+        Some((ended_tx.clone(), key)),
+    );
+    let Ok((stream, driver)) = started else {
+        return;
+    };
+    let _ = tx.try_send(plain);
+    conns.insert(key, tx);
+    tokio::spawn(driver.run(false));
+    permit.send((stream, peer));
 }
 
 #[cfg(test)]

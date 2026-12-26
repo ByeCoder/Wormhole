@@ -144,7 +144,7 @@ export function LogsPage({ servers }: { servers: ServerInfo[] }) {
               <span className="who">
                 {names.get(l.server) ?? l.server} · {t(`tun.side.${l.role}`)}
               </span>
-              <span>{l.text}</span>
+              <span className="msg" dir="ltr">{l.text}</span>
             </div>
           ))}
         </div>

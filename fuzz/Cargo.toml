@@ -1,0 +1,77 @@
+# Coverage-guided fuzzing of what Wormhole reads from the wire (cargo-fuzz, Linux, nightly).
+# The targets share their bodies with tests/robustness.rs: see harness.rs and docs/fuzzing.md.
+[package]
+name = "wormhole-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+wormhole = { path = ".." }
+libfuzzer-sys = "0.4"
+tokio = { version = "1", features = ["rt", "io-util", "time", "macros"] }
+
+# Not part of the root workspace: it needs nightly and libFuzzer.
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "mux_session"
+path = "fuzz_targets/mux_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mux_frames"
+path = "fuzz_targets/mux_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_frames"
+path = "fuzz_targets/ws_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ws_upgrade"
+path = "fuzz_targets/ws_upgrade.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_request"
+path = "fuzz_targets/open_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "paqet_packet"
+path = "fuzz_targets/paqet_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fec_shards"
+path = "fuzz_targets/fec_shards.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_packets"
+path = "fuzz_targets/sealed_packets.rs"
+test = false
+doc = false
+bench = false

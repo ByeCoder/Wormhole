@@ -360,6 +360,69 @@ impl PacketSocket {
         }
     }
 
+    /// Waits for packets and hands each to `each` with its sender: what one system call
+    /// read (several packets on Linux over UDP, see [`crate::recv_batch`]). `buf` is the
+    /// carrier's buffer when packets are read one at a time.
+    pub(crate) async fn recv_many(
+        &self,
+        receiver: &mut crate::recv_batch::Receiver,
+        buf: &mut [u8],
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))] mut each: impl FnMut(
+            &mut [u8],
+            SocketAddr,
+        ),
+    ) -> io::Result<()> {
+        match &self.kind {
+            Kind::Udp(socket) => {
+                let _ = &buf;
+                receiver.recv(socket, each).await
+            }
+            _ => {
+                let (n, from) = self.recv_from(buf).await?;
+                each(&mut buf[..n], from);
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether packets are worth holding for [`PacketSocket::try_send_many`]: plain UDP
+    /// (one system call per batch on Linux). Other carriers frame or build headers per packet.
+    pub(crate) fn sends_in_batches(&self) -> bool {
+        matches!(self.kind, Kind::Udp(_))
+    }
+
+    /// Sends the packets of `data` (`lens` gives their lengths, in order) to `peer`, or to
+    /// the configured peer, without waiting; returns how many went out. On Linux over UDP
+    /// one `sendmmsg` call sends them all; elsewhere it is one call per packet. A full
+    /// socket buffer stops it, as it would stop a single send: KCP resends what was lost.
+    pub(crate) fn try_send_many(
+        &self,
+        data: &[u8],
+        lens: &[usize],
+        peer: Option<SocketAddr>,
+        scratch: &mut Vec<u8>,
+    ) -> usize {
+        #[cfg(target_os = "linux")]
+        if let Kind::Udp(socket) = &self.kind {
+            return send_mmsg(socket, data, lens, peer);
+        }
+        let mut sent = 0;
+        let mut at = 0;
+        for &len in lens {
+            let packet = &data[at..at + len];
+            at += len;
+            let result = match peer {
+                Some(peer) => self.try_send_to(packet, peer, scratch),
+                None => self.try_send(packet, scratch),
+            };
+            if result.is_err() {
+                break;
+            }
+            sent += 1;
+        }
+        sent
+    }
+
     /// Sends to the configured peer without waiting. `scratch` is reusable packet space
     /// for the raw carrier; UDP ignores it.
     pub(crate) fn try_send(&self, payload: &[u8], _scratch: &mut Vec<u8>) -> io::Result<usize> {
@@ -412,6 +475,65 @@ impl PacketSocket {
             Kind::Icmp(socket) => socket.try_send_to(payload, peer, _scratch),
         }
     }
+}
+
+/// Packets per `sendmmsg` call (a batch with more is sent in several calls).
+#[cfg(target_os = "linux")]
+const MMSG_BATCH: usize = 64;
+
+/// `sendmmsg` over a UDP socket that does not block; returns how many packets went out.
+#[cfg(target_os = "linux")]
+fn send_mmsg(socket: &UdpSocket, data: &[u8], lens: &[usize], peer: Option<SocketAddr>) -> usize {
+    use std::os::fd::AsRawFd;
+    let to = peer.map(socket2::SockAddr::from);
+    let mut sent = 0;
+    let mut at = 0;
+    for chunk in lens.chunks(MMSG_BATCH) {
+        // SAFETY: plain C structs, valid when zeroed.
+        let mut iov: [libc::iovec; MMSG_BATCH] = unsafe { std::mem::zeroed() };
+        let mut msgs: [libc::mmsghdr; MMSG_BATCH] = unsafe { std::mem::zeroed() };
+        for (i, &len) in chunk.iter().enumerate() {
+            iov[i] = libc::iovec {
+                iov_base: data[at..].as_ptr() as *mut libc::c_void,
+                iov_len: len,
+            };
+            at += len;
+            let hdr = &mut msgs[i].msg_hdr;
+            hdr.msg_iov = &mut iov[i];
+            hdr.msg_iovlen = 1 as _;
+            if let Some(to) = &to {
+                hdr.msg_name = to.as_ptr() as *mut libc::c_void;
+                hdr.msg_namelen = to.len();
+            }
+        }
+        let result = socket.try_io(tokio::io::Interest::WRITABLE, || {
+            // SAFETY: every message points into `data` and `to`, which outlive the call;
+            // the kernel only reads them.
+            let n = unsafe {
+                libc::sendmmsg(
+                    socket.as_raw_fd(),
+                    msgs.as_mut_ptr(),
+                    chunk.len() as _,
+                    libc::MSG_DONTWAIT as _,
+                )
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        });
+        match result {
+            Ok(n) => {
+                sent += n;
+                if n < chunk.len() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    sent
 }
 
 /// Turns the core's [`SpoofParams`] into the socket's [`spoof::SpoofAddrs`]. The forged

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::time::{sleep, timeout_at, Instant};
 use tracing::{debug, error, info, warn};
 
@@ -146,12 +146,15 @@ pub fn is_full(e: &io::Error) -> bool {
 /// several sessions do not rotate in lockstep): the replacement is connected first, then
 /// the old session stops taking streams and closes once its streams are done.
 ///
+/// The same happens whenever `moves` changes (an `auto` tunnel going back to a better way).
+///
 /// Sessions coming up and failed attempts are counted in `link`.
 pub async fn maintain<C, Fut>(
     peer: &'static str,
     link: Arc<Peer>,
     mut connect: C,
     lifetime: Option<Duration>,
+    mut moves: Option<watch::Receiver<u64>>,
     on_session: impl Fn(Arc<Session>),
 ) where
     C: FnMut() -> Fut,
@@ -160,6 +163,9 @@ pub async fn maintain<C, Fut>(
     let mut backoff = BACKOFF_MIN;
     let mut retiring: Option<Arc<Session>> = None;
     loop {
+        if let Some(moves) = &mut moves {
+            moves.mark_unchanged();
+        }
         let session = match connect().await {
             Ok(session) => Arc::new(session),
             Err(e) => {
@@ -202,13 +208,23 @@ pub async fn maintain<C, Fut>(
                     backoff = BACKOFF_MIN;
                 }
             }
-            _ = rotate => {
+            _ = async { tokio::select! { _ = rotate => {}, _ = moved(&mut moves) => {} } } => {
                 debug!("rotating {kind} session to {peer}");
                 backoff = BACKOFF_MIN;
                 retiring = Some(session);
             }
         }
     }
+}
+
+/// Resolves when `moves` changes; never without one.
+async fn moved(moves: &mut Option<watch::Receiver<u64>>) {
+    if let Some(moves) = moves {
+        if moves.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 fn jitter(d: Duration) -> Duration {
@@ -306,9 +322,14 @@ mod tests {
         let p = pool.clone();
         let lifetime = Some(Duration::from_millis(300));
         let link = Arc::new(Peer::default());
-        tokio::spawn(maintain("test peer", link, connect, lifetime, move |s| {
-            p.add(s)
-        }));
+        tokio::spawn(maintain(
+            "test peer",
+            link,
+            connect,
+            lifetime,
+            None,
+            move |s| p.add(s),
+        ));
 
         // First session comes up.
         let first = peers_rx.recv().await.unwrap();

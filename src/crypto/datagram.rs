@@ -110,7 +110,9 @@ impl DatagramOpener {
         }
         let (number, body) = datagram.split_at_mut(NUMBER_LEN);
         let number = u64::from_le_bytes(number.try_into().ok()?);
-        if !self.window.is_new(number) {
+        // A sealer never gets this far, and the window could not hold it: its end, one more
+        // than the highest number, would wrap to 0 (found by fuzzing).
+        if number == u64::MAX || !self.window.is_new(number) {
             return None;
         }
         let payload = match &self.key {
@@ -192,6 +194,20 @@ mod tests {
             DatagramSealer::new(cipher, &K1).unwrap(),
             DatagramOpener::new(cipher, &K1).unwrap(),
         )
+    }
+
+    #[test]
+    fn the_last_number_is_refused_and_the_window_stays() {
+        for cipher in CIPHERS {
+            let (mut s, mut o) = pair(cipher);
+            let mut first = sealed(&mut s, b"one");
+            assert!(o.open(&mut first.clone()).is_some());
+            let mut last = first.clone();
+            last[..NUMBER_LEN].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(o.open(&mut last).is_none(), "{cipher:?}");
+            // The window did not move: the first datagram is still a replay.
+            assert!(o.open(&mut first).is_none(), "{cipher:?}");
+        }
     }
 
     #[test]

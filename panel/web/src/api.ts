@@ -126,6 +126,8 @@ export interface TunnelStatus {
     connected_secs?: number | null;
     connected: boolean;
     transport?: string | null;
+    /** The dialing side of an `auto` tunnel: the address its sessions go to now. */
+    remote?: string | null;
     sessions: number | null;
     rtt_ms: number | null;
     last_error: { secs_ago: number; text: string } | null;
@@ -154,6 +156,8 @@ export interface TunnelInfo {
   encryption?: string;
   listen: string | null;
   remote: string | null;
+  /** The other addresses an `auto` tunnel's dialing side may use, in order. */
+  fallback_remotes?: string[];
   forwards: { listen: string; target: string; protocol: string }[];
   active: boolean | null;
   status: TunnelStatus | null;
@@ -185,8 +189,8 @@ export interface BenchCandidate {
   key: string;
   /** The core transport: tcpmux, kcp, ws, wss or quic. */
   transport: string;
-  /** public, ipv6 (the public IPv6 addresses), or gre (across the private network link between the two servers). */
-  path: "public" | "ipv6" | "gre" | "vxlan";
+  /** public, ipv6 (the public IPv6 addresses), or a private network link between the two servers. */
+  path: "public" | "ipv6" | LinkKind;
   /** The server name a wss candidate sends (none: none, as for an IP address); missing in an older result. */
   sni?: string | null;
   network: string | null;
@@ -265,8 +269,8 @@ export type LinkTransport = "auto" | "tcpmux" | "kcp" | "wss" | "quic";
 /** How a private network's links are made. */
 export type LinkKind = "gre" | "vxlan" | "ipip" | "geneve" | "wireguard" | "sit";
 
-/** Whether a benchmark path goes across a private network link (GRE or VXLAN). */
-export const isPrivatePath = (path: string) => path === "gre" || path === "vxlan";
+/** Whether a benchmark path goes across a private network link. */
+export const isPrivatePath = (path: string) => ["gre", "vxlan", "ipip", "geneve", "wireguard", "sit"].includes(path);
 
 /** "GRE" or "VXLAN", as a label. */
 export const kindLabel = (kind: LinkKind | undefined) =>
@@ -471,6 +475,8 @@ export interface PairRequest {
   profile?: string;
   listen: string;
   dial: string;
+  /** `auto` only: other addresses of the accepting server (`host:port`), in the order they are tried after `dial`. */
+  fallbacks?: string[];
   pool?: number;
   ws_path?: string;
   /** ws / wss: `httpupgrade`, or `tls` for wss; left out: WebSocket frames. */
@@ -522,6 +528,8 @@ export interface Spec {
   profile?: string;
   listen?: string;
   remote?: string;
+  /** `auto`, the dialing side: the addresses tried after `remote`, in order. */
+  fallback_remotes?: string[];
   pool?: number;
   ws_path?: string;
   /** ws / wss: `httpupgrade`, or `tls` for wss; left out: WebSocket frames. */

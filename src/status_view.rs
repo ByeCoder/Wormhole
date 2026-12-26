@@ -171,7 +171,12 @@ pub fn render(style: &Style, name: &str, now: &Status, before: Option<(&Status, 
     if p.connected {
         parts.push(style.paint(&format!("{BOLD}{TEAL}"), "● connected"));
         if let Some(via) = &p.transport {
-            parts.push(format!("via {}", style.paint(AQUA, via)));
+            let to = p.remote.as_ref().map(|r| format!(" to {r}"));
+            parts.push(format!(
+                "via {}{}",
+                style.paint(AQUA, via),
+                to.unwrap_or_default()
+            ));
         }
         match (p.sessions, p.sessions_wanted) {
             (Some(n), Some(w)) => parts.push(format!("{n} of {w} sessions")),
@@ -308,6 +313,7 @@ mod tests {
             uptime_secs: 93_600,
             peer: PeerStatus {
                 transport: None,
+                remote: None,
                 connected: true,
                 sessions: Some(2),
                 sessions_wanted: Some(2),

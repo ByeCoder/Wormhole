@@ -51,6 +51,8 @@ export function MapPage({
   // The scene reads the latest data and settings without restarting.
   const data = useRef<MapData>({ servers: [], tunnels: [] });
   const lowRef = useRef(low);
+  const hint = useRef("");
+  hint.current = t("map.crowdedHint");
   const nav = useRef(navigate);
   nav.current = navigate;
   data.current = {
@@ -79,6 +81,7 @@ export function MapPage({
       palette: paletteNow,
       low: () => lowRef.current,
       rtl: () => document.documentElement.dir === "rtl",
+      hint: () => hint.current,
       onHover: setTip,
       onOpen: (hit) => nav.current(hit.kind === "tunnel" ? { page: "tunnels", tunnel: hit.id } : { page: "servers" }),
     });
@@ -104,6 +107,8 @@ export function MapPage({
   const hoveredServer = tip?.kind === "server" ? servers.find((s) => s.id === tip.id) : undefined;
   const hoveredTunnel = tip?.kind === "tunnel" ? tunnels.find((x) => x.name === tip.id) : undefined;
   const bandW = band.current?.clientWidth ?? 800;
+  const bandH = band.current?.clientHeight ?? 420;
+  const tipUp = !!tip && (tip.y > bandH / 2 || (tip.touch && tip.kind === "server"));
   const count = (s: TunnelState) => tunnels.filter((x) => x.state === s).length;
 
   if (!loaded) {
@@ -256,7 +261,7 @@ export function MapPage({
             {t("map.drag")}
           </span>
           {tip && (hoveredServer || hoveredTunnel) && (
-            <div className="map-tip is-on" style={{ left: Math.max(8, Math.min(tip.x + 16, bandW - 250)), top: tip.y + 16 }}>
+            <div className="map-tip is-on" style={{ left: Math.max(8, Math.min(tip.x + 16, bandW - 250)), ...(tipUp ? { bottom: bandH - tip.y + 16 } : { top: tip.y + 16 }) }}>
               {hoveredServer && (
                 <>
                   <b>
@@ -311,7 +316,7 @@ export function MapPage({
                     </span>
                   </div>
                   {hoveredTunnel.error && hoveredTunnel.state !== "up" && <div className="tip-err">{hoveredTunnel.error}</div>}
-                  <div className="tip-foot">{t("map.clickOpen")}</div>
+                  <div className="tip-foot">{t(tip.touch ? "map.tapOpen" : "map.clickOpen")}</div>
                 </>
               )}
             </div>
@@ -476,7 +481,7 @@ type JoinWay = "internet" | "gre" | "vxlan" | "ipip" | "geneve" | "reverse";
 const REVERSE_PORT = "29001";
 
 function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agentsOn: boolean; onClose: () => void }) {
-  const { t, digitsOf, toast } = useApp();
+  const { t, lang, digitsOf, toast } = useApp();
   const [way, setWay] = useState<JoinWay>("internet");
   const [name, setName] = useState("");
   const [host, setHost] = useState(location.hostname.replace(/^\[|\]$/g, ""));
@@ -801,8 +806,14 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
               {t("add.runInstalled")}
             </span>
             <CodeBlock text={`wormhole-manager --agent ${code}`} />
+            <span className="help">
+              {t("add.offline")}{" "}
+              <a href={`https://byecoder.github.io/Wormhole/${lang === "fa" ? "fa/" : ""}docs/offline/`} target="_blank" rel="noopener noreferrer">
+                {t("add.offlineLink")}
+              </a>
+            </span>
             {(!gre || rev) && transport !== "auto" && <span className="help">{t("add.via", { t: t(`add.x.${transport}`) })}</span>}
-            <span className="countdown">{joined ? "" : t("add.valid", { m: digitsOf(mmss) })}</span>
+            <span className="countdown">{joined ? "" : left > 0 ? t("add.valid", { m: digitsOf(mmss) }) : t("add.expired")}</span>
           </div>
           <div className={`waiting ${joined ? "done" : ""}`}>
             {!joined && (
@@ -1400,11 +1411,39 @@ function Sessions() {
   );
 }
 
-export function SettingsPage({ hasPassword, onPasswordSet, updates }: { hasPassword: boolean; onPasswordSet: () => void; updates?: React.ReactNode }) {
+/** The parts of the settings, each with its own address (#/settings/bak): id, title, icon. */
+export const SETTINGS = [
+  ["sec", "set.sec", "shield"],
+  ["upd", "set.updates", "update"],
+  ["tg", "set.telegram", "bell"],
+  ["use", "set.usage", "gauge"],
+  ["bak", "set.backup", "download"],
+  ["look", "set.look", "palette"],
+] as const;
+
+export function SettingsPage({
+  section,
+  onSection,
+  hasPassword,
+  onPasswordSet,
+  updates,
+}: {
+  section?: string;
+  onSection?: (id?: string) => void;
+  hasPassword: boolean;
+  onPasswordSet: () => void;
+  updates?: React.ReactNode;
+}) {
   const { t, lang, setLang, theme, setTheme, digits, setDigits, low, setLow, toast } = useApp();
   const [dialog, setDialog] = useState(false);
   const [backup, setBackup] = useState<"save" | "restore" | null>(null);
-  const [at, setAt] = useState("sec");
+  const [at, setAt] = useState(() => (SETTINGS.some(([id]) => id === section) ? (section as string) : "sec"));
+  useEffect(() => {
+    if (section && SETTINGS.some(([id]) => id === section)) {
+      setAt(section);
+      document.getElementById(`set-${section}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [section]);
   const row = (title: string, text: string, control: React.ReactNode) => (
     <div className="set-row">
       <div>
@@ -1414,14 +1453,7 @@ export function SettingsPage({ hasPassword, onPasswordSet, updates }: { hasPassw
       <div className="ctl">{control}</div>
     </div>
   );
-  const sections: [string, string, string][] = [
-    ["sec", t("set.sec"), "shield"],
-    ["upd", t("set.updates"), "update"],
-    ["tg", t("set.telegram"), "bell"],
-    ["use", t("set.usage"), "gauge"],
-    ["bak", t("set.backup"), "download"],
-    ["look", t("set.look"), "palette"],
-  ];
+  const sections: [string, string, string][] = SETTINGS.map(([id, label, icon]) => [id, t(label), icon]);
 
   // The section in view is the one lit in the list.
   useEffect(() => {
@@ -1448,6 +1480,7 @@ export function SettingsPage({ hasPassword, onPasswordSet, updates }: { hasPassw
             aria-current={at === id ? "true" : undefined}
             onClick={() => {
               setAt(id);
+              onSection?.(id);
               document.getElementById(`set-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
             }}
           >

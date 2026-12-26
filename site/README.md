@@ -8,7 +8,7 @@ The documentation website, at <https://byecoder.github.io/Wormhole/>. It is buil
 | Documentation pages | `docs/*.md` (English) and `docs/fa/*.md` (Persian), plus `CHANGELOG.md` |
 | Tokens and fonts | `panel/web/src/tokens.css`, `panel/web/src/fonts/` (the panel's own) |
 | The hero's drawing helpers | `panel/web/src/draw.ts` |
-| The live demo | `design/prototype/` (the interactive prototype, with sample data) |
+| The live demo and the tour's screens | `panel/web/` (the panel itself), with sample data from `panel/web/demo/` |
 | The front page, how-it-works, the diagrams | `site/src/` (written in both languages) |
 
 `scripts/prepare.mjs` copies the shared files into places Astro serves; the copies are not
@@ -18,7 +18,7 @@ committed.
 
 ```bash
 cd site
-npm ci
+npm ci             # the first build also installs panel/web's packages, for the demo
 npm run dev        # http://localhost:4321/Wormhole/ (search needs a build)
 npm run build      # the site, then the Pagefind search index, into dist/
 npm run check      # translations and links (needs the build)
@@ -37,8 +37,10 @@ npm test           # Playwright: axe in both themes and languages, search, the d
 - **Links must land.** `scripts/check-links.mjs` follows every internal link and `#anchor` of the built site.
 - **Nothing moves when the reader asks it not to.** `prefers-reduced-motion` and the low-power
   switch stop every animation; the hero holds still and is one screen tall.
-- **The demo is the prototype.** The site never edits `design/prototype/`; the language and
-  theme are passed in the address (`?lang=en&theme=dawn`) by a small patch in `prepare.mjs`.
+- **The demo is the panel.** `scripts/prepare.mjs` builds `panel/web` with its API answered in the
+  page (`panel/web/demo/api.ts`), so a change to the panel's look or texts shows in the demo with
+  no work. A call the panel gains is a type error there until the demo answers it. The language
+  and theme are passed in the address (`?lang=en&theme=dawn`); with no theme it takes the site's.
 
 ## Publishing
 

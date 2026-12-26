@@ -1055,6 +1055,7 @@ mod tests {
             uptime_secs: uptime,
             peer: PeerStatus {
                 transport: None,
+                remote: None,
                 connected: true,
                 sessions: None,
                 sessions_wanted: None,

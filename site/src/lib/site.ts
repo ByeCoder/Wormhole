@@ -6,6 +6,9 @@ export const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 export const REPO = "https://github.com/ByeCoder/Wormhole";
 declare const __WORMHOLE_VERSION__: string;
 export const VERSION: string = __WORMHOLE_VERSION__;
+declare const __WORMHOLE_DOWNLOADS__: number | null;
+export const DOWNLOADS: number | null = __WORMHOLE_DOWNLOADS__;
+export const count = (lang: Lang, n: number) => n.toLocaleString(lang === "fa" ? "fa-IR" : "en-US");
 
 /** A path on the site, in a language: href("fa", "/docs/panel/") */
 export const href = (lang: Lang, path = "/") => `${BASE}${lang === "fa" ? "/fa" : ""}${path}`;
@@ -25,6 +28,7 @@ export const ui = {
     tagline: "A fast, light tunnel core in Rust",
     skip: "Skip to content",
     docs: "Documentation",
+    tryPanel: "Try the panel",
     github: "GitHub",
     support: "Support",
     search: "Search the docs",
@@ -51,12 +55,17 @@ export const ui = {
     notFoundText: "The channel ends before this well. Try the documentation index or the search.",
     backHome: "Back to the front page",
     docsIntro: "Start with Getting started. Come back to the reference when you need a specific setting.",
+    demoTitle: "Try the panel",
+    demoLead: "The real panel's screens, fed with sample data. Everything runs in this page; nothing is sent anywhere.",
+    demoOpen: "Open it full screen",
+    demoNote: "Sample data. The password is wormhole.",
     breadcrumb: "Breadcrumb",
   },
   fa: {
     tagline: "هستهٔ تانل سریع و سبک، با Rust",
     skip: "پرش به محتوا",
     docs: "مستندات",
+    tryPanel: "پنل را امتحان کنید",
     github: "گیت‌هاب",
     support: "حمایت",
     search: "جستجو در مستندات",
@@ -83,6 +92,10 @@ export const ui = {
     notFoundText: "مجرا پیش از این چاه تمام می‌شود. فهرست مستندات یا جستجو را امتحان کنید.",
     backHome: "بازگشت به صفحهٔ اول",
     docsIntro: "از «شروع کار» آغاز کنید. برای یک تنظیم مشخص به صفحه‌های مرجع برگردید.",
+    demoTitle: "پنل را امتحان کنید",
+    demoLead: "صفحه‌های پنل واقعی، با داده‌های نمونه. همه‌چیز در همین صفحه اجرا می‌شود و چیزی جایی فرستاده نمی‌شود.",
+    demoOpen: "باز کردن تمام‌صفحه",
+    demoNote: "داده‌های نمونه. رمز: wormhole",
     breadcrumb: "مسیر",
   },
 } as const;
@@ -95,10 +108,10 @@ export interface Section {
 
 /** The map of the docs. A slug is the file name of a page in `docs/`, lower case. */
 export const SECTIONS: Section[] = [
-  { id: "start", title: { en: "Get started", fa: "شروع کار" }, pages: ["getting-started", "using-the-panel", "manager", "panel"] },
+  { id: "start", title: { en: "Get started", fa: "شروع کار" }, pages: ["getting-started", "using-the-panel", "tour", "manager", "offline", "panel"] },
   { id: "concepts", title: { en: "Concepts", fa: "مفاهیم" }, pages: ["how-it-works", "transports", "profiles", "udp-and-games", "cdn"] },
-  { id: "guides", title: { en: "Guides", fa: "راهنماها" }, pages: ["networks", "paqet", "troubleshooting", "speedtest", "telegram", "performance"] },
-  { id: "reference", title: { en: "Reference", fa: "مرجع" }, pages: ["configuration", "status", "accessibility"] },
+  { id: "guides", title: { en: "Guides", fa: "راهنماها" }, pages: ["networks", "paqet", "vpn", "troubleshooting", "speedtest", "telegram", "performance"] },
+  { id: "reference", title: { en: "Reference", fa: "مرجع" }, pages: ["configuration", "status", "profiling", "fuzzing", "accessibility"] },
   { id: "security", title: { en: "Security", fa: "امنیت" }, pages: ["security", "security-review"] },
   { id: "project", title: { en: "Project", fa: "پروژه" }, pages: ["changelog", "roadmap", "support"] },
 ];
@@ -107,8 +120,10 @@ export const SECTIONS: Section[] = [
 export const LABELS: Record<string, Record<Lang, string>> = {
   "getting-started": { en: "Getting started", fa: "شروع کار" },
   manager: { en: "The manager script", fa: "اسکریپت مدیر" },
+  offline: { en: "Without GitHub", fa: "نصب بدون GitHub" },
   panel: { en: "The web panel", fa: "پنل وب" },
   "using-the-panel": { en: "Using the panel", fa: "کار با پنل" },
+  tour: { en: "Guided tour", fa: "تور راهنما" },
   "how-it-works": { en: "How it works", fa: "چطور کار می‌کند" },
   transports: { en: "Transports", fa: "ترنسپورت‌ها" },
   profiles: { en: "Profiles", fa: "پروفایل‌ها" },
@@ -116,12 +131,15 @@ export const LABELS: Record<string, Record<Lang, string>> = {
   cdn: { en: "Behind a CDN", fa: "پشت CDN" },
   networks: { en: "Private networks (GRE, VXLAN)", fa: "شبکه‌های خصوصی (GRE، VXLAN)" },
   paqet: { en: "Paqet setup", fa: "راه‌اندازی Paqet" },
+  vpn: { en: "VPNs", fa: "VPN" },
   troubleshooting: { en: "Troubleshooting", fa: "عیب‌یابی" },
   speedtest: { en: "Speed test", fa: "تست سرعت" },
   telegram: { en: "Telegram alerts", fa: "اعلان تلگرام" },
   performance: { en: "Performance", fa: "کارایی" },
   configuration: { en: "Configuration", fa: "پیکربندی" },
   status: { en: "Status", fa: "وضعیت" },
+  profiling: { en: "Profiling", fa: "پروفایل‌گیری" },
+  fuzzing: { en: "Fuzzing", fa: "Fuzzing" },
   accessibility: { en: "Accessibility", fa: "دسترس‌پذیری" },
   security: { en: "Security", fa: "امنیت" },
   "security-review": { en: "Security review", fa: "بازبینی امنیتی" },
@@ -131,7 +149,7 @@ export const LABELS: Record<string, Record<Lang, string>> = {
 };
 
 /** Pages made by the site itself (not a file of docs/): they exist in both languages. */
-export const OWN_PAGES = new Set(["how-it-works"]);
+export const OWN_PAGES = new Set(["how-it-works", "tour"]);
 
 export const sectionOf = (slug: string) => SECTIONS.find((s) => s.pages.includes(slug));
 

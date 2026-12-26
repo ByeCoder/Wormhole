@@ -125,6 +125,13 @@ const ICONS: Record<string, ReactNode> = {
     </>
   ),
   chevron: <path d="m9 6 6 6-6 6" />,
+  menu: <path d="M4 7h16M4 12h16M4 17h10" />,
+  language: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M3.5 12h17M12 3.5c2.6 2.4 3.8 5.2 3.8 8.5s-1.2 6.1-3.8 8.5c-2.6-2.4-3.8-5.2-3.8-8.5s1.2-6.1 3.8-8.5Z" />
+    </>
+  ),
   more: <path d="M6 12h.01M12 12h.01M18 12h.01" strokeWidth="3" />,
   grip: <path d="M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01" strokeWidth="3" />,
   arrange: <path d="M7 4v16M4 7l3-3 3 3M17 20V4M14 17l3 3 3-3" />,
@@ -254,14 +261,17 @@ const FOCUSABLE =
  * Keeps the keyboard inside a modal: Tab and Shift+Tab go round its controls instead of out
  * into the page behind it, and when it closes focus goes back to what opened it.
  */
+const traps: HTMLElement[] = [];
+
 export function useFocusTrap(ref: RefObject<HTMLElement | null>) {
   useEffect(() => {
     const box = ref.current;
     if (!box) return;
+    traps.push(box);
     const opener = document.activeElement as HTMLElement | null;
     const controls = () => [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((n) => n.getClientRects().length > 0);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Tab") return;
+      if (e.key !== "Tab" || traps[traps.length - 1] !== box) return;
       const list = controls();
       if (list.length === 0) return e.preventDefault();
       const first = list[0];
@@ -279,6 +289,7 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>) {
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
+      traps.splice(traps.indexOf(box), 1);
       opener?.focus?.();
     };
   }, [ref]);
@@ -654,7 +665,8 @@ export function Sparkline({ values, className = "" }: { values: number[]; classN
   const W = 120;
   const H = 32;
   const top = Math.max(...values, 0.0001);
-  const pts = values.map((v, i) => [(i / (values.length - 1)) * W, H - 2 - (v / top) * (H - 6)]);
+  const low = Math.max(0, Math.min(...values, top * 0.8) - top * 0.1);
+  const pts = values.map((v, i) => [(i / (values.length - 1)) * W, H - 2 - ((v - low) / (top - low)) * (H - 6)]);
   const line = pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)} ${y.toFixed(1)}`).join(" ");
   return (
     <svg className={`spark ${className}`} viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">

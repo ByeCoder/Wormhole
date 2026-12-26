@@ -19,9 +19,10 @@ Unknown keys are errors, so a typo is caught rather than ignored.
 
 | Key | Values | Default | Notes |
 |---|---|---|---|
-| `transport` | `tcp`, `tcpmux`, `ws`, `wss`, `quic`, `kcp` | `tcp` | Same on both sides. See [Transports](transports.md). |
+| `transport` | `auto`, `multi`, `tcp`, `tcpmux`, `ws`, `wss`, `quic`, `kcp`, `paqet`, `spoof`, `icmp`, `dns`, `grpc`, `xhttp`, `shadowtls` | `tcp` | Same on both sides. `auto` is *smart* in the panel. See [Transports](transports.md). |
 | `listen` | `host:port` | | Listening side: entry in reverse mode, exit in direct mode. |
 | `remote` | `host:port` | | Dialing side: the other side's address (or a CDN edge). Resolved on every attempt. |
+| `fallback_remotes` | up to 3 `host:port` | `[]` | Dialing side, `transport = "auto"` only (1.3.0+): more addresses of the other side, tried in order when `remote` does not get through. Not with `mux.spread`. See [Transports](transports.md#more-than-one-address). |
 | `token` | at least 16 characters | required | Same on both sides. Generate with `wormhole token`. |
 | `encryption` | `auto`, `chacha20-poly1305`, `aes-256-gcm`, `none` | `auto` | `auto` dials with AES-256-GCM on CPUs with AES instructions, else ChaCha20-Poly1305, and accepts either. `none` only authenticates; set it on both sides or neither. `quic` always uses TLS 1.3: leave `auto`. |
 | `pool` | at least 1 | `8` | Reverse mode without mux: idle connections the exit keeps open. |

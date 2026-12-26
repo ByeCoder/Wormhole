@@ -16,9 +16,11 @@ on:
       - "README_FA.md"
       - "CHANGELOG.md"
       - "Cargo.toml"
-      - "panel/web/src/tokens.css"
-      - "panel/web/src/draw.ts"
-      - "panel/web/src/fonts/**"
+      - "panel/web/src/**"
+      - "panel/web/demo/**"
+      - "panel/web/public/**"
+      - "panel/web/package-lock.json"
+      - "panel/web/vite.demo.config.ts"
       - ".github/workflows/site.yml"
   push:
     branches: [main]
@@ -42,10 +44,18 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: site/package-lock.json
+          cache-dependency-path: |
+            site/package-lock.json
+            panel/web/package-lock.json
       - name: Install
         working-directory: site
         run: npm ci
+      - name: Install the panel's packages (the live demo is built from it)
+        working-directory: panel/web
+        run: npm ci
+      - name: Release version in the docs
+        working-directory: site
+        run: node scripts/check-release-version.mjs
       - name: Translations
         working-directory: site
         run: node scripts/check-translations.mjs

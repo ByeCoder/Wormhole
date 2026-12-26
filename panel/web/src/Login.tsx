@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { ApiError, api } from "./api";
+import { copyText } from "./clipboard";
 import { paletteNow } from "./draw";
 import { startLoginScene } from "./scene-login";
 import type { LoginScene } from "./scene-login";
@@ -13,6 +14,8 @@ export function tokenIn(text: string): string | null {
   const m = text.match(/#t=([0-9a-f]{64})/i) ?? text.match(/\b([0-9a-f]{64})\b/i);
   return m ? m[1].toLowerCase() : null;
 }
+
+const LINK_COMMAND = "wormhole-manager panel link";
 
 type T = (key: string, vars?: Record<string, string | number>) => string;
 
@@ -49,6 +52,7 @@ export function Login({
   const [busy, setBusy] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [shake, setShake] = useState(0);
+  const [copied, setCopied] = useState(false);
   const input = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -93,22 +97,23 @@ export function Login({
     requestAnimationFrame(() => input.current?.focus());
   };
 
+  const signInWithLink = async (text: string) => {
+    const token = tokenIn(text);
+    if (!token) return fail(t(text.trim() ? "login.notLink" : "login.emptyLink"));
+    setBusy(true);
+    setError("");
+    try {
+      const { csrf } = await api.loginWithLink(token);
+      await succeed(csrf);
+    } catch (e) {
+      fail(loginError(e, true, t, num));
+    }
+  };
+
   const submit = async (ev: FormEvent) => {
     ev.preventDefault();
     if (busy || leaving) return;
-    if (mode === "link") {
-      const token = tokenIn(linkText);
-      if (!token) return fail(t(linkText.trim() ? "login.notLink" : "login.emptyLink"));
-      setBusy(true);
-      setError("");
-      try {
-        const { csrf } = await api.loginWithLink(token);
-        await succeed(csrf);
-      } catch (e) {
-        fail(loginError(e, true, t, num));
-      }
-      return;
-    }
+    if (mode === "link") return signInWithLink(linkText);
     if (!password) return fail(t("login.empty"));
     setBusy(true);
     setError("");
@@ -228,6 +233,8 @@ export function Login({
                 onChange={(e) => {
                   setLinkText(e.target.value);
                   setError("");
+                  // A whole link pasted in needs no button.
+                  if (!busy && !leaving && linkText === "" && tokenIn(e.target.value)) void signInWithLink(e.target.value);
                 }}
               />
             )}
@@ -251,10 +258,24 @@ export function Login({
           <span>{busy ? t(mode === "link" ? "login.checking" : "login.signing") : t("login.enter")}</span>
         </button>
 
-        <p className="login-foot">
+        <div className="login-foot">
           <span>{t("login.foot")}</span>
-          <code dir="ltr">wormhole-manager panel link</code>
-        </p>
+          <button
+            type="button"
+            className={`login-cmd ${copied ? "done" : ""}`}
+            dir="ltr"
+            aria-label={t("copy.label", { what: t("login.cmd"), value: LINK_COMMAND })}
+            onClick={() =>
+              void copyText(LINK_COMMAND).then((ok) => {
+                setCopied(ok);
+                if (ok) setTimeout(() => setCopied(false), 1600);
+              })
+            }
+          >
+            <span>{LINK_COMMAND}</span>
+            <Icon name={copied ? "check" : "copy"} size={18} />
+          </button>
+        </div>
         <Copyright />
       </form>
       </div>

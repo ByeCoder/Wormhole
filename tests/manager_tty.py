@@ -112,11 +112,11 @@ def main():
     s.expect("Press any key to continue")
     s.key(" ")
 
-    # Ctrl+C inside a screen (11 is the logs, which asks which log first): straight back to
+    # Ctrl+C inside a screen (12 is the logs, which asks which log first): straight back to
     # the menu, no key in between.
     s.expect(MENU)
     s.key("1")
-    s.key("1")
+    s.key("2")
     s.key("\r")
     s.expect("Which log?")
     s.ctrl_c()

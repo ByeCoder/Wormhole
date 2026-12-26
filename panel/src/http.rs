@@ -2,7 +2,7 @@
 //! gets the same 404 page a plain nginx gives, so a scanner learns nothing.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -12,6 +12,8 @@ use axum::http::{header, HeaderValue, Response, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
@@ -190,6 +192,38 @@ async fn version(State(_): State<AppState>) -> impl IntoResponse {
     Json(json!({ "name": "wormhole-panel", "version": crate::version() }))
 }
 
+static PAGE_POLICY: LazyLock<HeaderValue> = LazyLock::new(|| {
+    let page = Assets::get("index.html").map(|f| f.data);
+    let page = String::from_utf8_lossy(page.as_deref().unwrap_or_default());
+    let policy = page_policy(&page);
+    HeaderValue::from_str(&policy).expect("a header value")
+});
+
+/// The app loads nothing from anywhere else. The only script inside the page is the one
+/// that sets its look before the first paint (`web/boot/boot.js`): it is allowed by its
+/// SHA-256 hash, so nothing injected into the page runs.
+fn page_policy(page: &str) -> String {
+    let scripts: String = inline_scripts(page)
+        .map(|s| {
+            let hash = ring::digest::digest(&ring::digest::SHA256, s.as_bytes());
+            format!(" 'sha256-{}'", STANDARD.encode(hash))
+        })
+        .collect();
+    format!(
+        "default-src 'self'; script-src 'self'{scripts}; connect-src 'self'; font-src 'self'; \
+         img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; \
+         worker-src 'none'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; \
+         form-action 'self'"
+    )
+}
+
+/// What stands in the page's own `<script>` tags (the ones with attributes load a file).
+fn inline_scripts(page: &str) -> impl Iterator<Item = &str> {
+    page.split("<script>")
+        .skip(1)
+        .filter_map(|rest| rest.split_once("</script>").map(|(script, _)| script))
+}
+
 /// A file of the web app, or its index page for a path the app handles itself.
 async fn asset(uri: Uri) -> Response<Body> {
     let wanted = uri.path().trim_start_matches('/');
@@ -223,15 +257,7 @@ async fn asset(uri: Uri) -> Response<Body> {
     };
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     // The app loads nothing from anywhere else, and cannot be framed.
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; \
-             img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; \
-             worker-src 'none'; manifest-src 'none'; frame-ancestors 'none'; base-uri 'none'; \
-             form-action 'self'",
-        ),
-    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, PAGE_POLICY.clone());
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -249,7 +275,9 @@ fn mime_of(name: &str) -> &'static str {
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" => "application/json",
+        "webmanifest" => "application/manifest+json",
         "svg" => "image/svg+xml",
+        "webp" => "image/webp",
         "png" => "image/png",
         "woff2" => "font/woff2",
         "ico" => "image/x-icon",
@@ -535,5 +563,14 @@ mod tests {
         for path in ["/w-7f3a9c/api/nothing", "/w-7f3a9c/assets/missing.js"] {
             assert_eq!(get_path(path).await.0, StatusCode::NOT_FOUND, "{path}");
         }
+    }
+
+    #[test]
+    fn only_the_page_s_own_inline_script_may_run() {
+        let page = "<script>a()</script><script type=\"module\" src=\"./x.js\"></script>";
+        assert!(page_policy(page)
+            .contains("script-src 'self' 'sha256-qVpDBgj7bpq5hMAcGp3AOc79J3Y1Z4HvySTwKrWDoy4='; "));
+        assert!(page_policy("").contains("script-src 'self'; "));
+        assert!(page_policy("").ends_with("form-action 'self'"));
     }
 }

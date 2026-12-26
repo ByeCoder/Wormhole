@@ -3,9 +3,8 @@
 This page walks through the panel in the order you need it, from a new server to a tunnel you
 can trust. You do not need any other tutorial: everything about servers and tunnels is done here,
 in the browser. Try the same screens first, with sample data and nothing to install, in the
-[live demo](https://byecoder.github.io/Wormhole/try/), take the
-[guided tour](https://byecoder.github.io/Wormhole/docs/tour/), which opens each screen as it explains it, or
-watch the [video tutorial](https://byecoder.github.io/Wormhole/docs/video/) (about two minutes, from a bare server to a running tunnel).
+[live demo](https://byecoder.github.io/Wormhole/try/) or take the
+[guided tour](https://byecoder.github.io/Wormhole/docs/tour/), which opens each screen as it explains it.
 
 ## 1. Sign in
 
@@ -39,8 +38,8 @@ Open **Tunnels**, then **New tunnel**. The wizard asks five short things and exp
 |---|---|
 | **Servers** | the *entry* (where your users connect) and the *exit* (which reaches the real services); the name is made from the two, change it if you like |
 | **Transport** | the direction, *reverse* (the exit dials the entry; the exit opens no port) or *direct*; the transport; the profile |
-| **Address** | the port the accepting side listens on, and the address the other side reaches it at |
-| **Ports** | what the entry opens for your users: `443, 8080-8090, 2053=53`, TCP, UDP or both |
+| **Address** | the port the accepting side listens on, and the address the other side reaches it at (with *smart*, up to four ordered addresses so the tunnel fails over automatically) |
+| **Ports** | what the entry opens for your users: `443, 8080-8090, 2053=53`, TCP, UDP or both, with one-click chips for common [VPNs](vpn.md) |
 | **Build** | a review, then the panel builds both sides and shows every step |
 
 What most tunnels never change waits under **More options** at the foot of a step, with a line
@@ -127,7 +126,7 @@ The panel keeps 15-minute sums for 90 days and daily sums for good, a few hundre
 tunnel a year. Every reading is compared with the last one kept, so restarting the panel, a
 tunnel or a server loses nothing and counts nothing twice; only what a tunnel moved in the
 moments before it crashed while the panel could not see it is lost. Exact counts need Wormhole
-2.7.0-beta.2 on the servers; a tunnel on an older one shows the users' bytes alone, marked as an
+1.0.0 on the servers; a tunnel on an older one shows the users' bytes alone, marked as an
 estimate. How it is counted: [Status](status.md#wire-what-the-network-really-carried).
 
 ## 5. Change, stop, test, delete
@@ -172,9 +171,11 @@ checked, and put back if it does not come up). The panel never updates by itself
 - **Ctrl+K** opens a search for pages, commands and tunnels (type a tunnel's name to open it).
 - The address follows the page, so the browser's Back button works and a bookmark opens the
   same page.
-- The top bar switches **Persian / English**, **Night / Dawn**, and a **low-power** mode that
-  stops the animation (also on when your browser asks for less motion).
-- Everything works on a phone.
+- The top bar switches **Persian / English** and **Night / Dawn**; a **low-power** mode (in
+  *Settings* and in `Ctrl+K`) stops the animation and turns on automatically when your browser asks
+  for less motion.
+- Everything works on a phone: a bottom bar with a *More* sheet reaches every page, and **Add to
+  Home Screen** installs the panel as a full-screen app.
 
 ## When something is wrong
 

@@ -455,6 +455,11 @@ fn print_summary(config: &Config) {
     if let Some(remote) = &config.tunnel.remote {
         println!("  remote    : {remote}");
     }
+    if config.tunnel.transport == TransportKind::Auto && !config.tunnel.fallback_remotes.is_empty()
+    {
+        let remotes: Vec<&str> = config.remotes().collect();
+        println!("  remotes   : {} (in this order)", remotes.join(", "));
+    }
     if let Some(dns) = &config.tunnel.dns {
         if config.is_acceptor() {
             println!(

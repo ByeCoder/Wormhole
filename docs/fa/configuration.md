@@ -20,9 +20,10 @@
 
 | کلید | مقدارها | پیش‌فرض | یادداشت |
 |---|---|---|---|
-| `transport` | `tcp`، `tcpmux`، `ws`، `wss`، `quic`، `kcp` | `tcp` | روی هر دو سمت یکسان. [ترنسپورت‌ها](transports.md) را ببینید. |
+| `transport` | `auto`، `multi`، `tcp`، `tcpmux`، `ws`، `wss`، `quic`، `kcp`، `paqet`، `spoof`، `icmp`، `dns`، `grpc`، `xhttp`، `shadowtls` | `tcp` | روی هر دو سمت یکسان. `auto` در پنل *smart* نام دارد. [ترنسپورت‌ها](transports.md) را ببینید. |
 | `listen` | `host:port` | | سمت شنونده: ورودی در حالت reverse، خروجی در حالت direct. |
 | `remote` | `host:port` | | سمت وصل‌شونده: آدرس سمت دیگر (یا یک edge از CDN). در هر تلاش دوباره resolve می‌شود. |
+| `fallback_remotes` | حداکثر ۳ `host:port` | `[]` | سمت وصل‌شونده، فقط برای `transport = "auto"` (از ۱٫۳٫۰): نشانی‌های دیگرِ سمت مقابل که وقتی `remote` رد نشود به ترتیب امتحان می‌شوند. با `mux.spread` ترکیب نمی‌شود. [ترنسپورت‌ها](transports.md#بیش-از-یک-نشانی) را ببینید. |
 | `token` | دست‌کم ۱۶ نویسه | الزامی | روی هر دو سمت یکسان. با `wormhole token` بسازید. |
 | `encryption` | `auto`، `chacha20-poly1305`، `aes-256-gcm`، `none` | `auto` | `auto` روی CPUهای دارای دستور AES با AES-256-GCM وصل می‌شود، وگرنه ChaCha20-Poly1305، و هر دو را می‌پذیرد. `none` فقط احراز هویت می‌کند؛ روی هر دو سمت یا هیچ‌کدام بگذارید. `quic` همیشه TLS 1.3 دارد: `auto` بماند. |
 | `pool` | دست‌کم ۱ | `8` | حالت reverse بدون mux: اتصال‌های بی‌کاری که خروجی باز نگه می‌دارد. |

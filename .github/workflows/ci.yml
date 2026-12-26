@@ -139,11 +139,28 @@ jobs:
         run: shellcheck -x tests/heal.sh && bash tests/heal.sh
       - name: The panel's port and a certificate of your own
         run: shellcheck -x tests/panel_port.sh && bash tests/panel_port.sh
+      - name: Install from a release archive, without GitHub
+        run: shellcheck -x tests/offline.sh && bash tests/offline.sh
       - run: cargo build --release --locked -p wormhole -p wormhole-panel
       - name: Install with the manager
         run: |
           sudo scripts/wormhole.sh install --binary target/release/wormhole --panel-binary target/release/wormhole-panel
           wormhole-manager help >/dev/null
+      - name: Network tuning is on after install, and off puts the settings back
+        run: |
+          test -f /etc/sysctl.d/90-wormhole.conf
+          test "$(sysctl -n net.ipv4.tcp_congestion_control)" = bbr
+          test "$(sysctl -n net.core.rmem_max)" -ge 33554432
+          before=$(sudo awk -F' = ' '$1 == "net.core.rmem_max" { print $2 }' /etc/wormhole/sysctl-before.conf)
+          sudo wormhole-manager tune off
+          test ! -e /etc/sysctl.d/90-wormhole.conf
+          test "$(sysctl -n net.core.rmem_max)" = "$before"
+          # Off stays off through an install, until it is turned on again.
+          sudo scripts/wormhole.sh install --binary target/release/wormhole --panel-binary target/release/wormhole-panel
+          test ! -e /etc/sysctl.d/90-wormhole.conf
+          sudo wormhole-manager tune on
+          test -f /etc/sysctl.d/90-wormhole.conf
+          sudo wormhole-manager tune status | grep -q 'on:'
       - name: Two tunnels by hand, as the agent would write them
         run: |
           python3 -m http.server 18081 --bind 127.0.0.1 >/dev/null 2>&1 &
@@ -304,6 +321,7 @@ jobs:
           test ! -e /usr/local/bin/wormhole-panel
           sudo wormhole-manager uninstall --yes
           test ! -e /usr/local/bin/wormhole
+          test ! -e /etc/sysctl.d/90-wormhole.conf
       - if: failure()
         run: sudo journalctl -u 'wormhole@*' -u wormhole-panel -u wormhole-agent -u 'wormhole-agent@*' --no-pager -n 300
 
@@ -353,6 +371,73 @@ jobs:
           name: browser-test-results
           path: panel/web/e2e-results
           retention-days: 7
+
+  # Throughput of this change next to main's, on the same runner in alternating rounds,
+  # as a table in the run's summary (scripts/bench-compare.sh). It reports and never
+  # fails: shared runners vary too much for a hard limit. Not a required check.
+  bench:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build this change and main
+        run: |
+          build() {
+            cargo test --release --test tunnel --no-run --message-format=json 2>/dev/null |
+              jq -r 'select(.profile.test == true and .target.name == "tunnel") | .executable' |
+              grep -v null | tail -n 1
+          }
+          cp "$(build)" "$RUNNER_TEMP/new"
+          git worktree add -q "$RUNNER_TEMP/main" "origin/${{ github.base_ref }}"
+          (cd "$RUNNER_TEMP/main" && cp "$(build)" "$RUNNER_TEMP/base")
+      - name: Compare
+        env:
+          WORMHOLE_BENCH_MIB: "64"
+          WORMHOLE_BENCH_SETUPS: tcp_direct,tcp_direct_aes,mux_direct,ws_direct,wss_direct,quic_direct,kcp_direct
+        run: |
+          {
+            echo "## Throughput: this change and main"
+            echo
+            echo "Localhost, one 2-vCPU runner, medians of 3 alternating rounds. Differences under"
+            echo "about 10 % are within the runner's noise."
+            echo
+            scripts/bench-compare.sh "$RUNNER_TEMP/base" "$RUNNER_TEMP/new" 3
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Coverage-guided fuzzing of what Wormhole reads from the wire, a minute per target
+  # (fuzz/, docs/fuzzing.md). tests/robustness.rs runs the same bodies in test-core; this
+  # job looks further. Not a required check: a crash it finds is a bug to fix, not a block.
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz each target
+        run: |
+          cd fuzz
+          for target in $(cargo fuzz list); do
+            echo "::group::$target"
+            cargo fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=60 -rss_limit_mb=2048 -timeout=10
+            echo "::endgroup::"
+          done
+      - name: Keep what crashed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          retention-days: 14
 
   # Known vulnerabilities in the dependencies (RustSec's advisory database). It runs on the
   # lock file, so it also catches an advisory published after the last change.

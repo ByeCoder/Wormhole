@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { ApiError, api, isPrivatePath } from "./api";
 import type { CheckReply, ForwardSpec, PairRequest, ServerInfo } from "./api";
 import { useApp } from "./store";
-import { Icon, Seg, useFocusTrap } from "./ui";
+import { Dialog, Icon, Seg, useFocusTrap } from "./ui";
 import { Checklist, opError, useOp } from "./ops";
 import { useNetworks } from "./Networks";
 import { GreChoice, linkBetween } from "./GreChoice";
@@ -23,7 +23,9 @@ import type { ProxyChoice } from "./ProxyProtocol";
 import { Choice, More, noteOf, pairOf } from "./Choice";
 import { BenchPanel, benchLabel, isV6 } from "./Benchmark";
 import type { BenchChoice } from "./Benchmark";
-import { DEFAULT_HANDSHAKE, DEFAULT_SNI, MUX_OPTIONAL, TRANSPORTS, joinTransport, multiPorts, runsTransport, transportLabel } from "./transport";
+import { DEFAULT_HANDSHAKE, DEFAULT_SNI, MUX_OPTIONAL, TRANSPORTS, hostPort, joinTransport, multiPorts, runsTransport, transportLabel, transportName } from "./transport";
+import { PortPresets } from "./PortPresets";
+import { Paths, pathsOf } from "./Paths";
 import { WsModeChoice, wsModeField } from "./WsMode";
 import type { WsMode } from "./WsMode";
 import { FIRST_TUNNEL_PORT, firstTunnelPort, freeTunnelPort, hostOf, portOf, portsInUse } from "./ports";
@@ -77,6 +79,12 @@ export function addressesOf(s: ServerInfo): string[] {
 
 export { hostOf, portOf };
 
+function likelyEntry(online: ServerInfo[]): string {
+  const entries = (s: ServerInfo) => s.tunnels.filter((x) => (x.forwards ?? []).length > 0).length;
+  const best = [...online].sort((a, b) => entries(b) - entries(a) || +b.local - +a.local)[0];
+  return best?.id ?? "";
+}
+
 export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: () => void }) {
   const { t, num, lang, toast } = useApp();
   const online = servers.filter((s) => s.online);
@@ -85,13 +93,14 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   useFocusTrap(box);
   const [step, setStep] = useState(0);
   const [back, setBack] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   const [name, setName] = useState("");
   // The name follows the two servers picked (tehran-frankfurt) until one is typed.
   const [nameTouched, setNameTouched] = useState(false);
   // Which field the error of the first step is about, to show it there.
   const [errAt, setErrAt] = useState<"name" | "servers" | null>(null);
-  const [entry, setEntry] = useState("");
-  const [exit, setExit] = useState("");
+  const [entry, setEntry] = useState(() => (online.length === 2 ? likelyEntry(online) : ""));
+  const [exit, setExit] = useState(() => (online.length === 2 ? (online.find((s) => s.id !== likelyEntry(online))?.id ?? "") : ""));
   const [mode, setMode] = useState("reverse");
   const [transport, setTransport] = useState<string>("tcp");
   // A multi tunnel's transports, in port order.
@@ -124,7 +133,8 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   // address, never over a private network.
   const paqet = transport === "paqet" || transport === "spoof" || transport === "icmp";
   const spoofOn = transport === "spoof";
-  const listenHost = !paqet && isV6(dialHost) ? "[::]" : "0.0.0.0";
+  // A smart tunnel can have more addresses to dial: the ones after `dialHost`, in order.
+  const [others, setOthers] = useState<string[]>([]);
   const { networks, links } = useNetworks();
   const [wsPath, setWsPath] = useState("/");
   const [wsMode, setWsMode] = useState<WsMode>("websocket");
@@ -133,6 +143,9 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   const [sni, setSni] = useState(DEFAULT_SNI);
   const [stHandshake, setStHandshake] = useState(DEFAULT_HANDSHAKE);
   const [mux, setMux] = useState(emptyMux());
+  const smart = transport === "auto" && !netId && !mux.spread;
+  const paths = smart ? pathsOf(dialHost, others) : [dialHost];
+  const listenHost = !paqet && paths.some(isV6) ? "[::]" : "0.0.0.0";
   const [kcp, setKcp] = useState(emptyKcp());
   const [tls, setTls] = useState(emptyTls());
   const [enc, setEnc] = useState<string>("auto");
@@ -163,8 +176,10 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   const takenNames = useMemo(() => new Set(servers.flatMap((s) => s.tunnels.map((x) => x.name))), [servers]);
   useEffect(() => {
     if (nameTouched || !entry || !exit) return;
-    const guess = suggestName(serverName(entry), serverName(exit));
-    if (!NAME.test(guess)) return;
+    const base = suggestName(serverName(entry), serverName(exit));
+    if (!NAME.test(base)) return;
+    let guess = base;
+    for (let n = 2; takenNames.has(guess); n++) guess = `${base.slice(0, 31 - String(n).length)}-${n}`;
     setName(guess);
     // An error about an empty name goes once the name is filled in for it.
     if (errAt === "name") {
@@ -213,6 +228,9 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
     if (guess) setDialHost(guess);
   }, [acceptor, servers]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // The other addresses were the accepting server's: another one starts without them.
+  useEffect(() => setOthers([]), [acceptor]);
+
   // Paqet runs over the public IPv4 addresses only: a private network is let go, and an IPv6 address to dial
   // gives way to the accepting server's IPv4 one.
   const ipv4Choices = addrChoices.filter((a) => !isV6(a));
@@ -241,7 +259,8 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
     transport: joinTransport(transport, muxOn).core,
     profile,
     listen: `${listenHost}:${listenPort}`,
-    dial: `${dialHost.includes(":") && !dialHost.startsWith("[") ? `[${dialHost}]` : dialHost}:${listenPort}`,
+    dial: hostPort(paths[0] ?? "", listenPort),
+    fallbacks: paths.length > 1 ? paths.slice(1).map((h) => hostPort(h, listenPort)) : undefined,
     network: netId || undefined,
     pool,
     ws_path: isWs ? wsPath : undefined,
@@ -347,6 +366,22 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   const labels = [t("wz.s1"), t("wz.s2"), t("wz.s3"), t("wz.s4"), t("wz.s5")];
   const dir = lang === "fa" ? -1 : 1;
 
+  const leave = () => {
+    if (running) return;
+    if (opId || (step === 0 && !ports && !nameTouched)) return onClose();
+    setLeaving(true);
+  };
+  const leaveNow = useRef(leave);
+  leaveNow.current = leave;
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || document.querySelector(".dialog-backdrop[role=dialog], .menu-list")) return;
+      leaveNow.current();
+    };
+    addEventListener("keydown", key);
+    return () => removeEventListener("keydown", key);
+  }, []);
+
   // What the folded groups of each step hold now, on the line that stands for them.
   const muxShown = muxOn || !MUX_OPTIONAL.includes(transport);
   const muxSpec = muxToSpec(mux);
@@ -386,7 +421,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
     <div ref={box} className={`wizard ${on ? "is-on" : ""}`} role="dialog" aria-modal="true" aria-label={t("wz.titleNew")}>
       <div className="wz-top">
         <h2>{t("wz.titleNew")}</h2>
-        <button className="x-btn" type="button" onClick={onClose} disabled={running} aria-label={t("close")}>
+        <button className="x-btn" type="button" onClick={leave} disabled={running} aria-label={t("close")}>
           <Icon name="x" />
         </button>
       </div>
@@ -483,7 +518,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                 </div>
                 <div className="wz-fields">
                   <Choice label={t("wz.modeLabel")} value={mode} options={[["reverse", t("wz.mode.reverse")], ["direct", t("wz.mode.direct")]]} onChange={setMode} hint={t(`wz.mode.${mode}.d`)} />
-                  <Choice label={t("wz.transport")} mono value={transport} options={TRANSPORTS.map((x) => [x, x])} onChange={setTransport} hint={t(`wz.tr.${transport}`)} />
+                  <Choice label={t("wz.transport")} mono value={transport} options={TRANSPORTS.map((x) => [x, transportName(x)])} onChange={setTransport} hint={t(`wz.tr.${transport}`)} />
                   {multi && <MultiPicker value={members} onChange={setMembers} />}
                   {has("dns") && <DnsResolvers value={dnsPath} onChange={setDnsPath} listener={serverName(acceptor)} dialer={serverName(dialer)} />}
                   <WsModeChoice transport={transport} value={wsMode} onChange={setWsMode} />
@@ -543,42 +578,64 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     )}
                     {udp && <span className="help">{t("wz.portUdp")}</span>}
                   </div>
-                  <div className="field" hidden={!!netId}>
-                    <label htmlFor="wz-dial">{t("wz.dial", { server: serverName(acceptor), other: serverName(dialer) })}</label>
-                    <input
-                      className="text mono"
-                      id="wz-dial"
-                      dir="ltr"
-                      value={dialHost}
-                      placeholder="203.0.113.5"
-                      onChange={(e) => {
-                        setDialTouched(true);
-                        setDialHost(e.target.value.trim());
-                      }}
-                    />
-                    <span className="help">{t("wz.dialHelp")}</span>
-                    {paqet && <span className="help">{transport === "icmp" ? t("icmp.ipv4Only") : t("paqet.ipv4Only")}</span>}
-                    {(paqet ? ipv4Choices : addrChoices).length > 0 && (
-                      <span className="addr-chips" aria-label={t("wz.dialSeen", { server: serverName(acceptor) })}>
-                        {(paqet ? ipv4Choices : addrChoices).map((a) => (
-                          <button
-                            key={a}
-                            type="button"
-                            className={`pchip as-btn ${a === dialHost ? "on" : ""}`}
-                            dir="ltr"
-                            onClick={() => {
-                              setDialTouched(true);
-                              setDialHost(a);
-                            }}
-                          >
-                            {a}
-                          </button>
-                        ))}
-                      </span>
-                    )}
-                    {mode === "direct" && <span className="help">{t("wz.directHelp", { server: serverName(acceptor), port: listenPort })}</span>}
-                  </div>
+                  {!smart && (
+                    <div className="field" hidden={!!netId}>
+                      <label htmlFor="wz-dial">{t("wz.dial", { server: serverName(acceptor), other: serverName(dialer) })}</label>
+                      <input
+                        className="text mono"
+                        id="wz-dial"
+                        dir="ltr"
+                        value={dialHost}
+                        placeholder="203.0.113.5"
+                        onChange={(e) => {
+                          setDialTouched(true);
+                          setDialHost(e.target.value.trim());
+                        }}
+                      />
+                      <span className="help">{t("wz.dialHelp")}</span>
+                      {paqet && <span className="help">{transport === "icmp" ? t("icmp.ipv4Only") : t("paqet.ipv4Only")}</span>}
+                      {(paqet ? ipv4Choices : addrChoices).length > 0 && (
+                        <span className="addr-chips" aria-label={t("wz.dialSeen", { server: serverName(acceptor) })}>
+                          {(paqet ? ipv4Choices : addrChoices).map((a) => (
+                            <button
+                              key={a}
+                              type="button"
+                              className={`pchip as-btn ${a === dialHost ? "on" : ""}`}
+                              dir="ltr"
+                              onClick={() => {
+                                setDialTouched(true);
+                                setDialHost(a);
+                              }}
+                            >
+                              {a}
+                            </button>
+                          ))}
+                        </span>
+                      )}
+                      {mode === "direct" && <span className="help">{t("wz.directHelp", { server: serverName(acceptor), port: listenPort })}</span>}
+                    </div>
+                  )}
                 </div>
+                {smart && (
+                  <Paths
+                    id="wz-path"
+                    value={paths}
+                    onChange={(list) => {
+                      setDialTouched(true);
+                      setDialHost(list[0] ?? "");
+                      setOthers(list.slice(1));
+                    }}
+                    known={addrChoices}
+                    links={links}
+                    networks={networks}
+                    entry={entry}
+                    exit={exit}
+                    acceptor={acceptor}
+                    serverName={serverName}
+                  />
+                )}
+                {transport === "auto" && !!netId && <p className="help">{t("paths.only")}</p>}
+                {transport === "auto" && !netId && !!mux.spread && <p className="help">{t("paths.spread")}</p>}
                 {has("wss") && (
                   <TlsChoice
                     value={tls}
@@ -651,6 +708,17 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                   <input className="text mono" id="wz-ports" dir="ltr" value={ports} placeholder="443, 8080-8090" onChange={(e) => setPorts(e.target.value)} />
                   <span className="help">{t("wz.portsHelp")}</span>
                 </div>
+                <div className="wz-narrow">
+                  <PortPresets
+                    ports={ports}
+                    protocol={protocol}
+                    transport={transport}
+                    onPick={(p, proto) => {
+                      setPorts(p);
+                      setProtocol(proto);
+                    }}
+                  />
+                </div>
                 <div className="port-chips" aria-live="polite">
                   {parsed.forwards.slice(0, 40).map((f) => (
                     <span className="pchip" key={f.listen + f.target}>
@@ -702,7 +770,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                             </dd>
                             <dt>{t(accepts ? "td.listen" : "wz.review.dials")}</dt>
                             <dd className="mono" dir="ltr">
-                              {netId ? (greAddr ? `${greAddr}:${listenPort}` : "GRE") : accepts ? `${listenHost}:${listenPort}` : `${dialHost}:${listenPort}`}
+                              {netId ? (greAddr ? `${greAddr}:${listenPort}` : "GRE") : accepts ? `${listenHost}:${listenPort}` : paths.map((h) => hostPort(h, listenPort)).join(" → ")}
                             </dd>
                             {side === "entry" && (
                               <>
@@ -779,6 +847,26 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
           </button>
         )}
       </div>
+      {leaving && (
+        <Dialog
+          title={t("wz.leaveTitle")}
+          onClose={() => setLeaving(false)}
+          footer={
+            <>
+              <button className="btn btn-ghost btn-sm" type="button" onClick={onClose}>
+                {t("wz.leave")}
+              </button>
+              <button className="btn btn-primary btn-sm" type="button" onClick={() => setLeaving(false)}>
+                {t("wz.stay")}
+              </button>
+            </>
+          }
+        >
+          <p className="small" style={{ margin: 0 }}>
+            {t("wz.leaveText")}
+          </p>
+        </Dialog>
+      )}
     </div>,
     document.body,
   );

@@ -16,7 +16,8 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Pinned: a new ubuntu-latest changes the C compiler under the release.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: true
       matrix:

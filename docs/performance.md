@@ -19,7 +19,10 @@ On a GitHub Actions runner (2 vCPU): `tcpmux` 2,960-3,420, `quic` 810-950, `kcp`
 Mbit/s. QUIC and KCP handle every packet in user space.
 
 UDP through `tcpmux` (8 clients, 32 packets in flight each): about 140,000 packets per
-second each way. An idle tunnel adds about 90 µs to a UDP round trip.
+second each way. An idle tunnel adds about 90 µs to a UDP round trip. On Linux, forwarded UDP
+ports and `kcp` receive and send packets in batches (`recvmmsg` / `sendmmsg`, up to 64 packets per
+system call on KCP and adaptive 8-packet receive slots on forwarded UDP), growing the batch buffer
+only when a burst actually arrives.
 
 Memory (RSS, static musl release build with mimalloc): about 8 MiB per side idle over
 `tcpmux`. 100 idle user connections over mux add about 1 MiB; 1,000 idle UDP flows about
@@ -85,6 +88,8 @@ bottleneck with a 50 ms queue. Its TCP side models the sender's TCP, so loss slo
    over more TCP connections, each with its own congestion window.
 5. **For many connections,** raise the open-file limit (the systemd unit sets
    `LimitNOFILE=1048576`).
+6. **Let the manager tune the kernel:** `wormhole-manager` enables BBR with `fq`, raises socket
+   buffer limits to 32 MiB and turns on MTU probing ([Network tuning](manager.md#network-tuning)).
 
 ## Running the benchmarks
 
@@ -97,4 +102,7 @@ scripts/rss.sh tcpmux 100                                                  # mem
 ```
 
 `WORMHOLE_BENCH_ONLY=kcp` limits `lossy_link` and `game_traffic` to rows whose name
-contains `kcp`. `WORMHOLE_BENCH_LOSS=1` runs one loss rate.
+contains `kcp`. `WORMHOLE_BENCH_LOSS=1` runs one loss rate. For `throughput`,
+`WORMHOLE_BENCH_SETUPS=tcpmux,kcp` filters the setups and `WORMHOLE_BENCH_MIB=512` sets the volume
+per round. `scripts/bench-compare.sh old-bin new-bin` alternates two binaries across odd rounds and
+prints the median change; see [Profiling](profiling.md).

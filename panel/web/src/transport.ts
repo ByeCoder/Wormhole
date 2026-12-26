@@ -61,9 +61,15 @@ export function reverseOk(host: string, port: string): boolean {
 /** `host:port`, an IPv6 address in brackets. */
 export const hostPort = (host: string, port: number | string) => (host.includes(":") && !host.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`);
 
-/** The transport as a list shows it: `tcpmux` is just tcp, and an auto tunnel says what it uses now. */
+/** What the panel calls the core's `auto`: the tunnel that picks its own transport and address. */
+export const SMART = "smart";
+
+/** A transport's name on a button. */
+export const transportName = (transport: string): string => (transport === "auto" ? SMART : transport);
+
+/** The transport as a list shows it: `tcpmux` is just tcp, and a smart (`auto`) or `multi` tunnel says what it uses now. */
 export function transportLabel(core: string, via?: string | null): string {
-  if (core === "auto") return via ? `auto → ${via.replace(/tcpmux/g, "tcp")}` : "auto";
+  if (core === "auto") return via ? `${SMART} → ${via.replace(/tcpmux/g, "tcp")}` : SMART;
   if (core === "multi") return via ? `multi → ${via.replace(/tcpmux/g, "tcp")}` : "multi";
   return core === "tcpmux" ? "tcp" : core === "tcp" ? "tcp · no mux" : core;
 }

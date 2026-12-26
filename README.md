@@ -13,6 +13,7 @@
 <p align="center">
   <b>English</b> · <a href="README_FA.md">فارسی</a> ·
   <a href="https://byecoder.github.io/Wormhole/">Website</a> ·
+  <a href="https://byecoder.github.io/Wormhole/try/">Live demo</a> ·
   <a href="https://byecoder.github.io/Wormhole/docs/">Docs</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
@@ -65,16 +66,18 @@ From there, everything's in the browser:
 2. use the wizard to make a tunnel between any two of them,
 3. done! 🎉
 
-## New in 1.2.0 ✨
+## New in 1.3.0 ✨
 
-- **Five new transports** for the hardest paths (both servers need 1.2.0):
-  - [`icmp`](docs/transports.md#icmp): the tunnel hidden inside ICMP echo (ping) packets, for routes where UDP and TCP are blocked but ping still gets through.
-  - [`dns`](docs/transports.md#dns): wrapped in DNS query/response messages, for paths that pass only DNS.
-  - [`grpc`](docs/transports.md#grpc): one bidirectional gRPC call over HTTP/2, to slip through CDNs and proxies that speak gRPC.
-  - [`xhttp`](docs/transports.md#xhttp): streamed over an ordinary HTTP/1.1 request, like XHTTP in Xray.
-  - [`shadowtls`](docs/transports.md#shadowtls): disguised as a connection to a real HTTPS site — stray probes are relayed to the genuine site, so the port looks like an ordinary mirror of it.
-- **Three new private-network kinds**, beside GRE and VXLAN: **IPIP** (the lightest, 20 bytes), **Geneve** (VXLAN's IETF-standard cousin), and **[WireGuard](docs/networks.md#wireguard)** — the first *encrypted* one, with the panel generating and distributing both ends' keys for you.
-- **Lighter:** the panel is 16 % smaller, and animations pause themselves when you can't see them.
+- **`smart` (`auto`) multi-address failover & failback:** give a `smart` tunnel up to four ordered addresses of the other server (IPv6, IPv4, private links). It dials in staggered 2 s steps, backs off unstable paths (10 m to 2 h), comes back to your preferred route cleanly without dropping open connections, and notifies you on [Telegram](docs/telegram.md).
+- **Faster paths out of the box:** forwarded ports on `0.0.0.0` automatically serve dual-stack IPv4 + IPv6, Linux UDP forwards and KCP batch packets with `recvmmsg` / `sendmmsg`, and `wormhole-manager` applies reversible BBR + 32 MiB buffer kernel tuning (`wormhole-manager tune`).
+- **[Works without GitHub](docs/offline.md):** install or update from a local tarball (`--file ARCHIVE`), and the panel caches the verified release so one-click updates to all your other servers still run over their agent links.
+- **One-click [VPN presets](docs/vpn.md), PWA & [Live panel demo](https://byecoder.github.io/Wormhole/try/):** instant presets for WireGuard, AmneziaWG, OpenVPN, L2TP/IPsec, IKEv2 and VLESS / Xray, a zero-flash inline boot screen, Add-to-Home-Screen PWA + mobile *More* sheet, clearer 10+ tunnel planet arcs, and an interactive demo & [guided tour](https://byecoder.github.io/Wormhole/docs/tour/) built from the real panel.
+- **[Fuzz-hardened](docs/fuzzing.md):** 8 `cargo-fuzz` targets across every wire parser and replay window, plus a [profiling guide](docs/profiling.md) and `scripts/bench-compare.sh`.
+
+### Added in 1.2.x
+
+- **Five new transports** for the hardest paths: [`icmp`](docs/transports.md#icmp), [`dns`](docs/transports.md#dns) (including recursive DNS resolver tunneling in 1.2.5), [`grpc`](docs/transports.md#grpc), [`xhttp`](docs/transports.md#xhttp), [`shadowtls`](docs/transports.md#shadowtls), plus [`multi`](docs/transports.md#multi).
+- **Three new private-network kinds**, beside GRE and VXLAN: **IPIP**, **Geneve**, and encrypted **[WireGuard](docs/networks.md#wireguard)** with automatic key distribution, plus multi-panel agent support (`wormhole-agent@NAME`).
 
 ## What you get 🚀
 
@@ -97,8 +100,8 @@ Everything else is on the website, in English and Persian:
 | [The manager script](https://byecoder.github.io/Wormhole/docs/manager/) | installing, updating, the menu |
 | [Transports](https://byecoder.github.io/Wormhole/docs/transports/) · [Which one?](https://byecoder.github.io/Wormhole/docs/how-it-works/) · [Paqet](https://byecoder.github.io/Wormhole/docs/paqet/) | picking and tuning |
 | [Configuration reference](https://byecoder.github.io/Wormhole/docs/configuration/) | every setting, with defaults and limits |
-| [UDP and games](https://byecoder.github.io/Wormhole/docs/udp-and-games/) · [CDN](https://byecoder.github.io/Wormhole/docs/cdn/) | specific setups |
-| [Troubleshooting](https://byecoder.github.io/Wormhole/docs/troubleshooting/) · [Security](https://byecoder.github.io/Wormhole/docs/security/) | when something's off |
+| [UDP and games](https://byecoder.github.io/Wormhole/docs/udp-and-games/) · [VPNs](https://byecoder.github.io/Wormhole/docs/vpn/) · [CDN](https://byecoder.github.io/Wormhole/docs/cdn/) | specific setups |
+| [Without GitHub](https://byecoder.github.io/Wormhole/docs/offline/) · [Troubleshooting](https://byecoder.github.io/Wormhole/docs/troubleshooting/) · [Security](https://byecoder.github.io/Wormhole/docs/security/) | offline ops & when something's off |
 | [Changelog](CHANGELOG.md) | what changed in each version |
 
 The same pages are plain Markdown in [`docs/`](docs/README.md) (Persian: [`docs/fa/`](docs/fa/README.md)).

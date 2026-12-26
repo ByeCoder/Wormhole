@@ -13,6 +13,7 @@
 <p align="center">
   <a href="README.md">English</a> · <b>فارسی</b> ·
   <a href="https://byecoder.github.io/Wormhole/fa/">وب‌سایت</a> ·
+  <a href="https://byecoder.github.io/Wormhole/fa/try/">دموی زنده</a> ·
   <a href="https://byecoder.github.io/Wormhole/fa/docs/">مستندات</a> ·
   <a href="docs/fa/CHANGELOG.md">تغییرات</a>
 </p>
@@ -76,16 +77,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ByeCoder/Wormhole/main/scrip
 3. و تمام! 🎉
 
 
-## تو نسخهٔ ۱٫۲٫۰ چی اضافه شد؟ ✨
+## تو نسخهٔ ۱٫۳٫۰ چی اضافه شد؟ ✨
 
-- **پنج ترنسپورت تازه** برای سخت‌ترین مسیرها (هر دو سرور باید ۱٫۲٫۰ باشن):
-  - [`icmp`](docs/fa/transports.md#icmp): تانل پنهان داخل بسته‌های ICMP echo (پینگ)، برای جاهایی که UDP و TCP بسته‌ست ولی پینگ رد می‌شه.
-  - [`dns`](docs/fa/transports.md#dns): پیچیده در پیام‌های پرس‌وجو/پاسخ DNS، برای مسیرهایی که فقط DNS رد می‌کنن.
-  - [`grpc`](docs/fa/transports.md#grpc): یه فراخوان gRPC دوطرفه روی HTTP/2، برای عبور از CDN و پروکسی‌هایی که gRPC می‌فهمن.
-  - [`xhttp`](docs/fa/transports.md#xhttp): استریم روی یه درخواست معمولی HTTP/1.1، مثل XHTTP تو Xray.
-  - [`shadowtls`](docs/fa/transports.md#shadowtls): شبیه اتصال به یه سایت HTTPS واقعی — کاوش‌های ناخواسته به سایت واقعی هدایت می‌شن، پس پورت مثل یه آینهٔ معمولی از اون سایت دیده می‌شه.
-- **سه نوع شبکهٔ خصوصی تازه** کنار GRE و VXLAN: **IPIP** (سبک‌ترین، ۲۰ بایت)، **Geneve** (پسرعموی استاندارد VXLAN)، و **[WireGuard](docs/fa/networks.md#wireguard)** — اولین نوع *رمزنگاری‌شده*، که پنل کلید هر دو سر رو خودش می‌سازه و پخش می‌کنه.
-- **سبک‌تر:** پنل ۱۶٪ کم‌حجم‌تر شده و انیمیشن‌ها وقتی دیده نمی‌شن خودشون متوقف می‌شن.
+- **جابه‌جایی خودکار `smart` (`auto`) بین چند نشانی و برگشت به راه بهتر:** تا چهار نشانی به ترتیب اولویت (IPv6، IPv4 و لینک‌های شبکهٔ خصوصی) به تانل `smart` بدهید؛ با گام‌های ۲ ثانیه‌ای موازی امتحان می‌کند، مسیر ناپایدار را موقت کنار می‌گذارد (۱۰ دقیقه تا ۲ ساعت)، بی‌قطع کردن اتصال‌های باز به راه بهتر برمی‌گردد و تو [تلگرام](docs/fa/telegram.md) خبر می‌ده.
+- **سرعت بیشتر از همون اول:** پورت‌های فوروارد روی `0.0.0.0` خودکار هم IPv4 و هم IPv6 رو جواب می‌دن، UDP و KCP روی لینوکس با `recvmmsg` / `sendmmsg` دسته‌ای کار می‌کنن، و `wormhole-manager` تنظیمات هسته (BBR و بافر ۳۲ مگابایتی، قابل برگشت با `wormhole-manager tune`) رو اعمال می‌کنه.
+- **[کار بدون GitHub](docs/fa/offline.md):** نصب و آپدیت از فایل محلی (`--file ARCHIVE`)؛ پنل نسخهٔ امضاشده رو نگه می‌داره تا بقیهٔ سرورها رو همچنان از روی لینک خودشون با یه کلیک آپدیت کنه.
+- **پورت‌های آمادهٔ [VPN](docs/fa/vpn.md)، اپ PWA و [دموی زندهٔ پنل](https://byecoder.github.io/Wormhole/fa/try/):** دکمه‌های آماده برای WireGuard، AmneziaWG، OpenVPN، L2TP/IPsec، IKEv2 و VLESS / Xray، بارگذاری فوری بدون پرش نور، نصب روی صفحهٔ اصلی گوشی (PWA) و برگهٔ *بیشتر*، نقشهٔ خواناتر برای ۱۰+ تانل، و دموی تعاملی و [تور راهنما](https://byecoder.github.io/Wormhole/fa/docs/tour/) از روی خود پنل واقعی.
+- **[سخت‌سازی با فازینگ](docs/fa/fuzzing.md):** ۸ هدف `cargo-fuzz` روی همهٔ پارسرهای پروتکل و پنجرهٔ تکرار، همراه با راهنمای [پروفایلینگ](docs/fa/profiling.md) و `scripts/bench-compare.sh`.
+
+### اضافه‌شده در ۱٫۲٫x
+
+- **پنج ترنسپورت تازه** برای سخت‌ترین مسیرها: [`icmp`](docs/fa/transports.md#icmp)، [`dns`](docs/fa/transports.md#dns) (شامل عبور از resolverهای بازگشتی DNS در ۱٫۲٫۵)، [`grpc`](docs/fa/transports.md#grpc)، [`xhttp`](docs/fa/transports.md#xhttp)، [`shadowtls`](docs/fa/transports.md#shadowtls) و [`multi`](docs/fa/transports.md#multi).
+- **سه نوع شبکهٔ خصوصی تازه** کنار GRE و VXLAN: **IPIP**، **Geneve** و **[WireGuard](docs/fa/networks.md#wireguard)** رمزنگاری‌شده با ساخت و پخش خودکار کلیدها، به‌علاوهٔ پشتیبانی از چند پنل روی یک سرور (`wormhole-agent@NAME`).
 
 ## چی بهت می‌ده؟ 🚀
 
@@ -108,8 +111,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ByeCoder/Wormhole/main/scrip
 | [اسکریپت مدیر](https://byecoder.github.io/Wormhole/fa/docs/manager/) | نصب، آپدیت، منو |
 | [ترنسپورت‌ها](https://byecoder.github.io/Wormhole/fa/docs/transports/) · [کدوم یکی؟](https://byecoder.github.io/Wormhole/fa/docs/how-it-works/) · [Paqet](https://byecoder.github.io/Wormhole/fa/docs/paqet/) | انتخاب و تنظیم |
 | [مرجع تنظیمات](https://byecoder.github.io/Wormhole/fa/docs/configuration/) | همهٔ تنظیم‌ها با پیش‌فرض و محدوده |
-| [UDP و بازی](https://byecoder.github.io/Wormhole/fa/docs/udp-and-games/) · [CDN](https://byecoder.github.io/Wormhole/fa/docs/cdn/) | راه‌اندازی‌های خاص |
-| [عیب‌یابی](https://byecoder.github.io/Wormhole/fa/docs/troubleshooting/) · [امنیت](https://byecoder.github.io/Wormhole/fa/docs/security/) | وقتی یه چیزی درست کار نمی‌کنه |
+| [UDP و بازی](https://byecoder.github.io/Wormhole/fa/docs/udp-and-games/) · [VPNها](https://byecoder.github.io/Wormhole/fa/docs/vpn/) · [CDN](https://byecoder.github.io/Wormhole/fa/docs/cdn/) | راه‌اندازی‌های خاص |
+| [بدون GitHub](https://byecoder.github.io/Wormhole/fa/docs/offline/) · [عیب‌یابی](https://byecoder.github.io/Wormhole/fa/docs/troubleshooting/) · [امنیت](https://byecoder.github.io/Wormhole/fa/docs/security/) | کار آفلاین و عیب‌یابی |
 | [تغییرات](docs/fa/CHANGELOG.md) | هر نسخه چی عوض شد |
 
 همین صفحه‌ها به صورت Markdown تو پوشهٔ [`docs/fa/`](docs/fa/README.md) هم هستن (انگلیسی: [`docs/`](docs/README.md)).

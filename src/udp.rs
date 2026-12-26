@@ -505,7 +505,7 @@ impl PacketSink for ReplyTo {
 
 /// Binds the UDP socket of a forward rule.
 pub async fn bind(listen: &str, udp: &UdpTuning) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(listen).await?;
+    let socket = crate::listen::udp(listen).await?;
     tune(&socket, udp);
     Ok(socket)
 }
@@ -565,51 +565,87 @@ where
     let socket = Arc::new(socket);
     let flows = Arc::new(Mutex::new(Flows::default()));
     let open = Arc::new(open);
-    let mut buf = vec![0u8; PACKET_BUFFER];
+    let mut receiver = crate::recv_batch::Receiver::new();
+    let mut batch = Vec::new();
     loop {
-        let (n, client) = match socket.recv_from(&mut buf).await {
-            Ok(v) => v,
+        batch.clear();
+        let read = receiver.recv(&socket, |packet, from| {
+            batch.push((Bytes::copy_from_slice(packet), from));
+        });
+        match read.await {
+            Ok(()) => {}
             // Linux reports ICMP errors for earlier replies here; not fatal.
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => continue,
             Err(e) => return Err(e),
-        };
-        let packet = Bytes::copy_from_slice(&buf[..n]);
+        }
+        // One lock for every packet the call read.
         let mut guard = flows.lock().unwrap_or_else(|e| e.into_inner());
         let table = &mut *guard;
         let now = Instant::now();
-        match table.map.get(&client) {
-            Some(FlowState::Active { queue, .. }) => match queue.push(packet) {
-                Ok(()) => continue,
-                // The flow is behind: drop, as the network would.
-                Err(PushError::Full) => continue,
-                // The flow just ended; start a new one.
-                Err(PushError::Closed(p)) => {
-                    if let Some(slot) = slot_for(table, client, per_ip.as_ref(), &stats) {
-                        let rule = (&udp, target.as_str(), duplicate, &stats);
-                        start_flow(table, client, p, slot, &socket, rule, &flows, &open);
-                    }
-                    continue;
-                }
-            },
-            Some(FlowState::Failed { until }) if now < *until => continue,
-            _ => {}
+        for (packet, client) in batch.drain(..) {
+            let rule = (&udp, target.as_str(), duplicate, &stats);
+            admit(
+                table,
+                client,
+                packet,
+                now,
+                per_ip.as_ref(),
+                &socket,
+                rule,
+                &flows,
+                &open,
+            );
         }
-        if table.active >= udp.max_flows {
-            let due = table
-                .last_full_warning
-                .map_or(true, |t| now.duration_since(t) >= FULL_WARN_INTERVAL);
-            if due {
-                table.last_full_warning = Some(now);
-                warn!(%target, max = udp.max_flows, "too many UDP flows (tuning.udp_max_flows), dropping packets from new clients; the ones open go on");
-            }
-            continue;
-        }
-        let Some(slot) = slot_for(table, client, per_ip.as_ref(), &stats) else {
-            continue;
-        };
-        let rule = (&udp, target.as_str(), duplicate, &stats);
-        start_flow(table, client, packet, slot, &socket, rule, &flows, &open);
     }
+}
+
+/// Hands a packet from `client` to its flow, or starts one for it.
+#[allow(clippy::too_many_arguments)]
+fn admit<O, F>(
+    table: &mut Flows,
+    client: SocketAddr,
+    packet: Bytes,
+    now: Instant,
+    per_ip: Option<&Arc<PerIp>>,
+    socket: &Arc<UdpSocket>,
+    rule: (&UdpTuning, &str, Option<Duplicate>, &Arc<ForwardStats>),
+    flows: &Arc<Mutex<Flows>>,
+    open: &Arc<O>,
+) where
+    O: Fn() -> F + Send + Sync + 'static,
+    F: Future<Output = io::Result<Channel>> + Send + 'static,
+{
+    let (udp, target, _, stats) = rule;
+    match table.map.get(&client) {
+        Some(FlowState::Active { queue, .. }) => match queue.push(packet) {
+            Ok(()) => return,
+            // The flow is behind: drop, as the network would.
+            Err(PushError::Full) => return,
+            // The flow just ended; start a new one.
+            Err(PushError::Closed(p)) => {
+                if let Some(slot) = slot_for(table, client, per_ip, stats) {
+                    start_flow(table, client, p, slot, socket, rule, flows, open);
+                }
+                return;
+            }
+        },
+        Some(FlowState::Failed { until }) if now < *until => return,
+        _ => {}
+    }
+    if table.active >= udp.max_flows {
+        let due = table
+            .last_full_warning
+            .map_or(true, |t| now.duration_since(t) >= FULL_WARN_INTERVAL);
+        if due {
+            table.last_full_warning = Some(now);
+            warn!(%target, max = udp.max_flows, "too many UDP flows (tuning.udp_max_flows), dropping packets from new clients; the ones open go on");
+        }
+        return;
+    }
+    let Some(slot) = slot_for(table, client, per_ip, stats) else {
+        return;
+    };
+    start_flow(table, client, packet, slot, socket, rule, flows, open);
 }
 
 /// The per-address slot for a new flow of `client` (`Some(None)` without a limit), or

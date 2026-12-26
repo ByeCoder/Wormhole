@@ -20,8 +20,11 @@
 #   wormhole-manager agent add CODE [--name NAME]   connect to one more panel, keeping the others
 #   wormhole-manager agent list | logs NAME | remove NAME
 #   wormhole-manager status              what runs here, and this server's addresses
+#   wormhole-manager tune [on|off]       BBR and larger network buffers (on after install)
 #
 # If GitHub limits your downloads, set GITHUB_TOKEN to a personal access token: it lifts the limit.
+# Without GitHub at all (a server in Iran): copy a release archive to the server, unpack it and
+# run the script inside it; any command then installs from that file (docs/offline.md).
 set -euo pipefail
 
 REPO="ByeCoder/Wormhole"
@@ -633,6 +636,98 @@ sync_manager() {
     fi
 }
 
+# Unpacks the checked archive $1/$2.tar.gz of version $3 and puts its programs in place.
+# The archive and its proofs are also kept where the panel looks for its own release, so it
+# can update the agents of other servers without reaching GitHub.
+unpack_release() {
+    local tmp=$1 name=$2 version=$3
+    tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
+    install -m 0755 "$tmp/$name/wormhole" "$BIN"
+    # Releases from 0.8 carry the web panel and its agent in the same archive.
+    if [[ -f "$tmp/$name/wormhole-panel" ]]; then
+        install -m 0755 "$tmp/$name/wormhole-panel" "$PANEL_BIN"
+        if [[ -s "$tmp/$name.tar.gz.sig" ]]; then
+            local keep="$PANEL_DATA/updates/${version#v}/release" e
+            if mkdir -p "$keep" 2>/dev/null; then
+                for e in tar.gz tar.gz.sha256 tar.gz.sig; do
+                    cp -f "$tmp/$name.$e" "$keep/" 2>/dev/null || true
+                done
+            fi
+        fi
+    fi
+}
+
+# ---- Installing without GitHub ----
+# A release archive already on this server (wormhole-vX.Y.Z-ARCH-linux.tar.gz, with its .sha256
+# and .sig next to it), for servers that cannot reach GitHub (docs/offline.md): given with
+# --file or WORMHOLE_ARCHIVE, or found by itself when this script is run from the unpacked
+# archive.
+LOCAL_ARCHIVE=${WORMHOLE_ARCHIVE:-}
+
+# The version in an archive's name ("wormhole-v1.3.0-x86_64-linux.tar.gz" gives v1.3.0), when it
+# is one for this server's CPU; else it fails.
+archive_version() {
+    local base a
+    base=$(basename "$1")
+    a=$(arch 2>/dev/null) || return 1
+    [[ "$base" == wormhole-v*-"$a"-linux.tar.gz ]] || return 1
+    base=${base#wormhole-}
+    echo "${base%-"$a"-linux.tar.gz}"
+}
+
+# Prints the newest archive for this CPU next to the unpacked archive this script is in (or
+# next to the script), or in the current directory. Not for the installed wormhole-manager:
+# an old archive left in a folder must not be installed again by `wormhole-manager update`.
+find_local_archive() {
+    local self dir pkg f v found=""
+    self=${BASH_SOURCE[0]:-}
+    [[ -f "$self" ]] || return 1
+    self=$(realpath "$self")
+    [[ "$self" != "$(realpath "$MANAGER" 2>/dev/null || echo "$MANAGER")" ]] || return 1
+    dir=$(dirname "$self")
+    pkg=$(dirname "$dir")
+    for dir in "$(dirname "$pkg")" "$dir" "$PWD"; do
+        for f in "$dir"/wormhole-v*-linux.tar.gz; do
+            [[ -f "$f" ]] || continue
+            v=$(archive_version "$f") || continue
+            found+="${v#v}"$'\t'"$f"$'\n'
+        done
+    done
+    [[ -n "$found" ]] || return 1
+    printf '%s' "$found" | sort -V -k1,1 | tail -n 1 | cut -f2-
+}
+
+# Installs Wormhole from the archive $1 (version $2, if one was asked for, must match it).
+install_from_archive() {
+    local file=$1 want=${2:-} version name tmp a e
+    a=$(arch)
+    [[ -f "$file" ]] || die "No file at $file."
+    version=$(archive_version "$file") ||
+        die "$(basename "$file") is not a Wormhole archive for this server's CPU ($a): the file's name must be like wormhole-v1.3.0-$a-linux.tar.gz."
+    [[ -z "$want" || "${want#v}" == "${version#v}" ]] ||
+        die "The file is Wormhole $version, not $want."
+    name="wormhole-$version-$a-linux"
+    info "Installing Wormhole $version from $file (nothing is downloaded)"
+    tmp=$(mktemp -d)
+    cp "$file" "$tmp/$name.tar.gz"
+    for e in sha256 sig; do
+        [[ -f "$file.$e" ]] && cp "$file.$e" "$tmp/$name.tar.gz.$e"
+    done
+    if [[ -f "$tmp/$name.tar.gz.sha256" ]]; then
+        (cd "$tmp" && sha256sum -c --quiet "$name.tar.gz.sha256") ||
+            { rm -rf "$tmp"; die "Checksum mismatch: the file is damaged. Download it again."; }
+        verify_signature "$tmp" "$name" "$version"
+    else
+        warn "$name.tar.gz.sha256 and $name.tar.gz.sig are not next to the file: it cannot be checked."
+        if ! confirm "Install it without checking?" n; then
+            rm -rf "$tmp"
+            die "Nothing was installed. Put the .sha256 and .sig files of the same release next to the archive."
+        fi
+    fi
+    unpack_release "$tmp" "$name" "$version"
+    rm -rf "$tmp"
+}
+
 cmd_install() {
     need_root
     need_systemd
@@ -652,11 +747,13 @@ cmd_install() {
     if [[ -n "$binary" ]]; then
         [[ -x "$binary" ]] || die "No executable at $binary."
         install -m 0755 "$binary" "$BIN"
+    elif [[ -n "$LOCAL_ARCHIVE" ]]; then
+        install_from_archive "$LOCAL_ARCHIVE" "$version"
     else
         local a tmp
         a=$(arch)
         [[ -n "$version" ]] || version=$(latest_version)
-        [[ -n "$version" ]] || die "Could not find the latest release (GitHub may be limiting you: set GITHUB_TOKEN)."
+        [[ -n "$version" ]] || die "Could not find the latest release (GitHub may be limiting you: set GITHUB_TOKEN, or install from a file: docs/offline.md)."
         info "Downloading Wormhole $version for $a"
         local name="wormhole-$version-$a-linux"
         tmp=$(mktemp -d)
@@ -668,12 +765,7 @@ cmd_install() {
         (cd "$tmp" && sha256sum -c --quiet "$name.tar.gz.sha256") ||
             die "Checksum mismatch: the download is damaged."
         verify_signature "$tmp" "$name" "$version"
-        tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
-        install -m 0755 "$tmp/$name/wormhole" "$BIN"
-        # Releases from 0.8 carry the web panel and its agent in the same archive.
-        if [[ -f "$tmp/$name/wormhole-panel" ]]; then
-            install -m 0755 "$tmp/$name/wormhole-panel" "$PANEL_BIN"
-        fi
+        unpack_release "$tmp" "$name" "$version"
         rm -rf "$tmp"
     fi
     mkdir -p "$CONF_DIR"
@@ -684,6 +776,7 @@ cmd_install() {
     fi
     install_manager
     ok "Installed: $("$BIN" --version)"
+    tune_default
     info "Manage it any time with: ${C_BOLD}wormhole-manager${C_RESET}"
 }
 
@@ -897,11 +990,169 @@ cmd_uninstall() {
     fi
     rm -f "$PANEL_BIN"
     systemctl daemon-reload
+    if tune_is_on; then
+        tune_off >/dev/null
+    fi
+    rm -f "$TUNE_DECLINED"
     if ((purge)); then
         rm -rf "$CONF_DIR" "$PANEL_DIR" "$PANEL_DATA"
     fi
     ok "Wormhole is removed."
     rm -f "$MANAGER"
+}
+
+# ---- Network tuning ----
+
+# Linux's defaults are made for short paths: CUBIC slows down hard on the loss a long
+# international path has, and the socket buffers cap one connection at a few Mbit/s once the
+# round trip is long (a connection carries at most its window per round trip). wormhole-manager
+# writes one sysctl file: BBR with fq, larger buffers, and path MTU probing (a tunnel inside a
+# tunnel often meets a path that drops large packets without saying so). The values from
+# before are saved, so `tune off` puts them back at once.
+TUNE_FILE=/etc/sysctl.d/90-wormhole.conf
+TUNE_MODULES=/etc/modules-load.d/wormhole.conf
+TUNE_BEFORE=$CONF_DIR/sysctl-before.conf
+# Written by `tune off`: install and update then leave the tuning off.
+TUNE_DECLINED=$CONF_DIR/tune-off
+TUNE_KEYS=(net.core.default_qdisc net.ipv4.tcp_congestion_control net.core.rmem_max
+    net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_mtu_probing
+    net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_notsent_lowat net.core.netdev_max_backlog
+    net.core.somaxconn)
+TUNE_BUFFER=33554432 # 32 MiB: 250 Mbit/s over a 1 s round trip, 1 Gbit/s at 250 ms
+
+# tune_max NOW WANT: the larger of the two (NOW may be empty or not a number).
+tune_max() {
+    if [[ "$1" =~ ^[0-9]+$ ]] && (($1 > $2)); then
+        printf '%s' "$1"
+    else
+        printf '%s' "$2"
+    fi
+}
+
+# tune_at_least KEY N: N, or the value KEY has now when that is larger.
+tune_at_least() {
+    tune_max "$(sysctl -n "$1" 2>/dev/null || true)" "$2"
+}
+
+# tune_triple KEY MIN DEFAULT MAX: the three numbers of tcp_rmem / tcp_wmem, none of them
+# below what the kernel has now.
+tune_triple() {
+    local a b c
+    read -r a b c < <(sysctl -n "$1" 2>/dev/null || echo "0 0 0")
+    printf '%s %s %s' "$(tune_max "$a" "$2")" "$(tune_max "$b" "$3")" "$(tune_max "$c" "$4")"
+}
+
+tune_is_on() { [[ -f "$TUNE_FILE" ]]; }
+
+# The congestion control the kernel uses now.
+tune_cc() { sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown; }
+
+# Writes and applies the tuning.
+tune_on() {
+    need_root
+    if ! command -v sysctl >/dev/null; then
+        warn "No sysctl on this server: the network tuning is skipped."
+        return 0
+    fi
+    mkdir -p "$CONF_DIR" /etc/sysctl.d
+    rm -f "$TUNE_DECLINED"
+    if [[ ! -f "$TUNE_BEFORE" ]]; then
+        local key value
+        for key in "${TUNE_KEYS[@]}"; do
+            value=$(sysctl -n "$key" 2>/dev/null | tr '\t' ' ' || true)
+            if [[ -n "$value" ]]; then
+                printf '%s = %s\n' "$key" "$value"
+            fi
+        done >"$TUNE_BEFORE"
+    fi
+    local bbr=0
+    modprobe tcp_bbr 2>/dev/null || true
+    if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+        bbr=1
+    fi
+    {
+        echo "# Written by wormhole-manager: faster tunnels over long paths (docs/performance.md)."
+        echo "# Turn it off and get the values from before back: wormhole-manager tune off"
+        echo "net.core.default_qdisc = fq"
+        if ((bbr)); then
+            echo "net.ipv4.tcp_congestion_control = bbr"
+        fi
+        echo "net.core.rmem_max = $(tune_at_least net.core.rmem_max $TUNE_BUFFER)"
+        echo "net.core.wmem_max = $(tune_at_least net.core.wmem_max $TUNE_BUFFER)"
+        echo "net.ipv4.tcp_rmem = $(tune_triple net.ipv4.tcp_rmem 4096 131072 $TUNE_BUFFER)"
+        echo "net.ipv4.tcp_wmem = $(tune_triple net.ipv4.tcp_wmem 4096 65536 $TUNE_BUFFER)"
+        echo "net.ipv4.tcp_mtu_probing = 1"
+        echo "net.ipv4.tcp_slow_start_after_idle = 0"
+        echo "net.ipv4.tcp_notsent_lowat = 131072"
+        echo "net.core.netdev_max_backlog = $(tune_at_least net.core.netdev_max_backlog 16384)"
+        echo "net.core.somaxconn = $(tune_at_least net.core.somaxconn 4096)"
+    } >"$TUNE_FILE.tmp"
+    mv "$TUNE_FILE.tmp" "$TUNE_FILE"
+    if ((bbr)); then
+        mkdir -p "$(dirname "$TUNE_MODULES")"
+        echo tcp_bbr >"$TUNE_MODULES"
+    fi
+    # A container (LXC, OpenVZ) may refuse some keys: the others are still set.
+    if ! sysctl -q -e -p "$TUNE_FILE" >/dev/null 2>&1; then
+        warn "Some network settings could not be set here (a container?). The rest are applied."
+    fi
+    if ((bbr)); then
+        ok "Network tuning is on: $(tune_cc), 32 MiB buffers, MTU probing."
+    else
+        ok "Network tuning is on: 32 MiB buffers, MTU probing (this kernel has no BBR)."
+    fi
+}
+
+# Removes the tuning and puts back the values from before it.
+tune_off() {
+    need_root
+    rm -f "$TUNE_FILE" "$TUNE_MODULES"
+    if [[ -f "$TUNE_BEFORE" ]]; then
+        sysctl -q -e -p "$TUNE_BEFORE" >/dev/null 2>&1 || true
+        rm -f "$TUNE_BEFORE"
+    fi
+    if [[ -d "$CONF_DIR" ]]; then
+        : >"$TUNE_DECLINED"
+    fi
+    ok "Network tuning is off: the settings from before it are back."
+}
+
+tune_status() {
+    if tune_is_on; then
+        kv "Tuning" "on: $(tune_cc), larger buffers ($TUNE_FILE)"
+    else
+        kv "Tuning" "off (turn it on: wormhole-manager tune on)"
+    fi
+}
+
+# Install and update turn the tuning on, unless it was turned off on purpose.
+tune_default() {
+    if [[ -n "${WORMHOLE_NO_TUNE:-}" || -f "$TUNE_DECLINED" ]] || tune_is_on; then
+        return 0
+    fi
+    tune_on || warn "The network tuning could not be applied."
+}
+
+cmd_tune() {
+    case ${1:-status} in
+        on) tune_on ;;
+        off) tune_off ;;
+        status) tune_status ;;
+        *) die "tune: on | off | status" ;;
+    esac
+}
+
+screen_tune() {
+    tune_status
+    echo
+    if tune_is_on; then
+        if confirm "Turn the network tuning off (the settings from before it come back)?"; then
+            tune_off
+        fi
+    elif confirm "Turn the network tuning on (BBR, larger buffers, MTU probing)?"; then
+        tune_on
+    fi
+    return 0
 }
 
 # ---- Addresses ----
@@ -2130,6 +2381,7 @@ cmd_status() {
         return 0
     fi
     status_rows
+    tune_status
     if [[ -f "$PANEL_CONF" ]]; then
         panel_show "$(panel_host "")"
     fi
@@ -2188,8 +2440,9 @@ MENU_ROWS=(
     "aremove|10|Remove the agent|Disconnect from the panel; its tunnels keep running. Asks first."
     ""
     "#SYSTEM"
-    "logs|11|Live logs|Follow the panel's or the agent's log. Ctrl+C comes back here."
-    "uninstall|12|Uninstall Wormhole|Remove what Wormhole installed on this server. Asks first."
+    "tune|11|Network tuning|BBR and larger network buffers: faster tunnels over long paths. On or off."
+    "logs|12|Live logs|Follow the panel's or the agent's log. Ctrl+C comes back here."
+    "uninstall|13|Uninstall Wormhole|Remove what Wormhole installed on this server. Asks first."
     "exit|0|Exit|Close the menu. Run wormhole-manager to open it again."
 )
 # The items whose number is drawn in red.
@@ -2645,6 +2898,7 @@ menu() {
             premove) run_screen cmd_panel uninstall ;;
             agent) run_screen screen_agent ;;
             aremove) run_screen screen_agent_remove ;;
+            tune) run_screen screen_tune ;;
             logs) run_screen screen_logs ;;
             uninstall) run_screen cmd_uninstall ;;
             exit) menu_goodbye ;;
@@ -2681,14 +2935,41 @@ usage() {
                                                only the tunnels it made)
   agent list | status NAME | logs NAME | remove NAME
   status                                       what runs here, and this server's addresses
+  tune [on | off | status]                     BBR and larger network buffers (on after install;
+                                               off puts the settings from before back)
   tunnel-cert --domain D | --ip A [--email E]  a Let's Encrypt certificate for a wss tunnel (the
                                                panel runs this on the server the tunnel listens on)
+
+  --file ARCHIVE    with install, update, panel install or --agent: install from a release
+                    archive on this server instead of downloading it (no GitHub needed; its
+                    .sha256 and .sig go next to it). Run from an unpacked archive, the
+                    archive next to it is found by itself. See docs/offline.md.
 
   Set GITHUB_TOKEN if GitHub limits your downloads.
 EOF
 }
 
 main() {
+    # --file ARCHIVE goes with any command: install, update, panel install, --agent or the menu.
+    local args=()
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            --file)
+                [[ $# -ge 2 ]] || die "--file needs the path of a release archive (wormhole-vX.Y.Z-ARCH-linux.tar.gz)."
+                LOCAL_ARCHIVE=$2 && shift 2
+                ;;
+            --file=*) LOCAL_ARCHIVE=${1#--file=} && shift ;;
+            *) args+=("$1") && shift ;;
+        esac
+    done
+    set -- ${args[@]+"${args[@]}"}
+    [[ -n "$LOCAL_ARCHIVE" ]] || LOCAL_ARCHIVE=$(find_local_archive || true)
+    if [[ -n "$LOCAL_ARCHIVE" ]]; then
+        [[ -f "$LOCAL_ARCHIVE" ]] || die "No file at $LOCAL_ARCHIVE."
+        LOCAL_ARCHIVE=$(realpath "$LOCAL_ARCHIVE")
+        # Nothing is asked of GitHub: the release is the file.
+        export WORMHOLE_NO_UPDATE_CHECK=1
+    fi
     case ${1:-} in
         help | -h | --help | tunnel-cert) ;;
         *) sync_manager ;;
@@ -2702,6 +2983,7 @@ main() {
         agent) shift && cmd_agent "$@" ;;
         --agent) shift && agent_join "$@" ;;
         status) cmd_status ;;
+        tune) shift && cmd_tune "$@" ;;
         tunnel-cert) shift && cmd_tunnel_cert "$@" ;;
         help | -h | --help) usage ;;
         *) usage && exit 1 ;;

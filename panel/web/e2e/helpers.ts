@@ -22,7 +22,14 @@ export async function signIn(page: Page, opts: { lang?: "en" | "fa"; theme?: "ni
 export const PAGES = ["map", "servers", "tunnels", "networks", "logs", "settings"] as const;
 
 export async function goTo(page: Page, name: (typeof PAGES)[number]) {
-  const items = page.locator(".rail-item:not(.rail-extra)");
-  await items.nth(PAGES.indexOf(name)).click();
+  await expect(page.locator(".rail-item").first()).toBeVisible({ timeout: 30_000 });
+  const item = page.locator(".rail-item:not(.rail-extra)").nth(PAGES.indexOf(name));
+  if (await item.isVisible()) await item.click();
+  else {
+    // on a phone the logs and the settings are under More
+    await page.locator(".rail-more").click();
+    await page.locator(".more-list .more-row").nth(PAGES.indexOf(name) - PAGES.indexOf("logs")).click();
+    await expect(page.locator(".dialog")).toHaveCount(0);
+  }
   await expect(page.locator(".page.is-on").first()).toBeVisible();
 }

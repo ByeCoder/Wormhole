@@ -477,6 +477,10 @@ pub struct Spec {
     pub listen: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
+    /// The dialing side of an `auto` tunnel: other addresses of the same server, in the order
+    /// they are tried when `remote` does not work. Only an agent of 1.3.0 or newer reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_remotes: Vec<String>,
     /// Sent when a tunnel is made or its token changes; `None` keeps the one in the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
@@ -764,6 +768,9 @@ pub struct TunnelInfo {
     pub encryption: String,
     pub listen: Option<String>,
     pub remote: Option<String>,
+    /// The other addresses an `auto` tunnel's dialing side may use, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_remotes: Vec<String>,
     pub forwards: Vec<ForwardInfo>,
     /// systemd says the service runs. `None` where systemd is not there to ask.
     pub active: Option<bool>,

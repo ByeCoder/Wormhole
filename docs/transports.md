@@ -475,10 +475,10 @@ address of the server) or which WebSocket *Host* it sends. A certificate checked
 name is refused, and the listening side logs `received fatal alert: BadCertificate`; in a config
 written by hand, set `tls.sni` to the certificate's domain or address.
 
-## `auto`
+## smart (`auto`)
 
-`transport = "auto"` is for networks where you do not know which way gets through, or where a
-way that worked stops working. The listening side opens all of these at once:
+`transport = "auto"`, *smart* in the panel, is for networks where you do not know which way gets
+through, or where a way that worked stops working. The listening side opens all of these at once:
 
 | Transport | Port |
 |---|---|
@@ -486,13 +486,48 @@ way that worked stops working. The listening side opens all of these at once:
 | `kcp` | UDP, the same port number |
 | `ws` | TCP, the next port (the WebSocket path is made from the token) |
 
-The dialing side starts with the one that worked last. If connecting stalls for four seconds,
-or fails, it tries the next, round and round, and remembers the one that got through. It
-always multiplexes and pings every 2 seconds (`tunnel.mux.ping_interval_secs` changes it), so
-a link that goes quiet is dropped after about 4 seconds and made again over whichever
-transport gets through. It needs the three ports open on the listening side; if the UDP or
-`ws` port cannot be bound, that transport is left out (and logged), and `tcpmux` must bind.
-`[tunnel.kcp]` applies to its KCP part; `[tunnel.ws]` and `[tunnel.tls]` are not used.
+The dialing side tries them in this order and uses the first that gets through. When a way does
+not answer within two seconds the next one is tried beside it, so a silent network costs seconds.
+It always multiplexes and pings every 2 seconds (`tunnel.mux.ping_interval_secs` changes it), so
+a link that goes quiet is dropped after about 4 seconds and made again over whichever way gets
+through.
+
+It needs the three ports open on the listening side; if the UDP or `ws` port cannot be bound,
+that transport is left out (and logged), and `tcpmux` must bind. `[tunnel.kcp]` applies to its
+KCP part; `[tunnel.ws]` and `[tunnel.tls]` are not used.
+
+### More than one address
+
+From 1.3.0 the dialing side can have up to four addresses of the other server, in the order you
+prefer them: its IPv6 and its IPv4, or its address on a [private network](networks.md) between the
+two. When IPv6 stops, the tunnel goes on over IPv4, and the other way round.
+
+```toml
+[tunnel]
+transport = "auto"
+remote = "[2001:db8::5]:3080"
+fallback_remotes = ["203.0.113.5:3080", "10.77.0.2:3080"]
+```
+
+Every transport is tried on the first address, then on the second, and so on. The listening side
+must listen on every address: `0.0.0.0:3080`, or `[::]:3080` when one of them is IPv6 (that takes
+IPv4 too). Only the dialing side needs 1.3.0.
+
+A GRE, VXLAN, IPIP, Geneve or WireGuard link runs over the servers' own IPv4 or IPv6 addresses and
+stops when those do, so a link over IPv4 is no way out of a broken IPv4: keep an address of the
+other kind in the list.
+
+### Leaving a way, and coming back
+
+- **A way that keeps dropping is left alone.** Two connections in a row that end within a minute
+  put it aside for 10 minutes, then 20, 40, up to 2 hours. It is still tried last, when nothing
+  else gets through. A connection that holds for 10 minutes clears its record.
+- **The better way is taken up again.** While the tunnel is on a later way, the earlier ones are
+  tried every 10 minutes. One that holds for 30 seconds is used again. Connections that are open
+  end where they started; new ones take the better way.
+
+`wormhole status` and the panel say which transport and address are in use, and the panel's
+Telegram bot tells you when they change.
 
 ### Every transport at once (`spread`)
 

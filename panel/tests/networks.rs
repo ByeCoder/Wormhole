@@ -222,6 +222,7 @@ async fn links_are_made_on_both_servers_reused_undone_and_protected() {
         profile: None,
         listen: "0.0.0.0:3080".into(),
         dial: "203.0.113.5:3080".into(),
+        fallbacks: Vec::new(),
         pool: None,
         ws_path: None,
         ws_mode: None,

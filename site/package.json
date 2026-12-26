@@ -2,13 +2,13 @@
   "name": "wormhole-site",
   "private": true,
   "type": "module",
-  "version": "1.2.5",
+  "version": "1.3.0",
   "scripts": {
     "prepare-assets": "node scripts/prepare.mjs",
     "dev": "npm run prepare-assets && astro dev",
     "build": "npm run prepare-assets && astro build && pagefind --site dist --output-subdir _pagefind",
     "preview": "astro preview",
-    "check": "node scripts/check-translations.mjs && node scripts/check-links.mjs",
+    "check": "node scripts/check-translations.mjs && node scripts/check-release-version.mjs && node scripts/check-links.mjs",
     "test": "playwright test"
   },
   "dependencies": {

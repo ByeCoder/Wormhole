@@ -1,0 +1,5 @@
+/* The one thing the demo adds to the panel: under the sign-in button, a note with the password. */
+.demo-note { display: none; margin: 10px 0 0; text-align: center; color: var(--text-2); font-size: var(--fs-sm); }
+html[lang="fa"] .demo-note[lang="fa"],
+html[lang="en"] .demo-note[lang="en"] { display: block; }
+.demo-note b { font-family: var(--font-mono); color: var(--accent); }

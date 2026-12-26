@@ -78,6 +78,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     html.lang = lang;
     html.dir = lang === "fa" ? "rtl" : "ltr";
     html.dataset.theme = theme;
+    const tc = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    const cs = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+    if (tc) tc.content = theme === "night" ? "#07041a" : "#f1eeff";
+    if (cs) cs.content = theme === "night" ? "dark" : "light";
   }, [lang, theme]);
 
   // Low-power mode turns the glass, the glow and the 3D motion off (styles read data-low).

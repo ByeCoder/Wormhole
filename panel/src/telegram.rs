@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{debug, warn};
 
-use crate::alerts::{Alerter, Notice, Rules};
+use crate::alerts::{Alerter, Notice, Rules, Way};
 use crate::auth::now;
 use crate::db::Db;
 use crate::hub::{Hub, ServerView};
@@ -795,6 +795,33 @@ pub mod text {
         }
     }
 
+    /// A transport as the panel names it.
+    fn transport_name(core: &str) -> &str {
+        match core {
+            "auto" => "smart",
+            "tcpmux" => "tcp",
+            other => other,
+        }
+    }
+
+    /// Where a tunnel moved from and to, saying only what changed: the transport, the
+    /// address, or both.
+    fn ways(fa: bool, from: &Way, to: &Way) -> (String, String) {
+        let same_place = from.remote == to.remote || from.remote.is_none() || to.remote.is_none();
+        let same_transport = from.transport == to.transport;
+        let say = |w: &Way| {
+            let transport = esc(transport_name(&w.transport));
+            let remote = esc(w.remote.as_deref().unwrap_or_default());
+            match (same_place, same_transport) {
+                (true, _) => transport,
+                (_, true) => format!("<code>{remote}</code>"),
+                _ if fa => format!("{transport} روی <code>{remote}</code>"),
+                _ => format!("{transport} at <code>{remote}</code>"),
+            }
+        };
+        (say(from), say(to))
+    }
+
     /// What a tunnel's error likely means, on a line of its own (nothing for one not known).
     fn cause(out: &mut String, fa: bool, error: &str) {
         if let Some(c) = crate::cause::Cause::of(error) {
@@ -855,14 +882,23 @@ pub mod text {
                     }
                     match (transport.is_empty(), peer) {
                         (false, Some(p)) if fa => {
-                            let _ = write!(out, "\n{} بین {server} و {}", esc(transport), esc(p));
+                            let _ = write!(
+                                out,
+                                "\n{} بین {server} و {}",
+                                esc(transport_name(transport)),
+                                esc(p)
+                            );
                         }
                         (false, Some(p)) => {
-                            let _ =
-                                write!(out, "\n{} between {server} and {}", esc(transport), esc(p));
+                            let _ = write!(
+                                out,
+                                "\n{} between {server} and {}",
+                                esc(transport_name(transport)),
+                                esc(p)
+                            );
                         }
                         (false, None) => {
-                            let _ = write!(out, "\n{}", esc(transport));
+                            let _ = write!(out, "\n{}", esc(transport_name(transport)));
                         }
                         (true, _) => {}
                     }
@@ -952,6 +988,21 @@ pub mod text {
                         let _ = write!(
                             out,
                             "🟢 Users get through tunnel <b>{name}</b> again (blocked for {d})"
+                        );
+                    }
+                }
+                Notice::TunnelMoved { name, from, to } => {
+                    let name = esc(name);
+                    let (a, b) = ways(fa, from, to);
+                    if fa {
+                        let _ = write!(
+                            out,
+                            "🔀 تانل <b>{name}</b> از {a} به {b} رفت؛ وصل است و کار می‌کند."
+                        );
+                    } else {
+                        let _ = write!(
+                            out,
+                            "🔀 Tunnel <b>{name}</b> moved from {a} to {b}. It is up and working."
                         );
                     }
                 }
@@ -1544,14 +1595,14 @@ mod tests {
             also: vec!["t2".into(), "t3".into()],
         }];
         let en = text::notices(false, &notes);
-        assert!(en.contains("tcpmux between Tehran and Frankfurt"), "{en}");
+        assert!(en.contains("tcp between Tehran and Frankfurt"), "{en}");
         assert!(
             en.contains("Likely: The connection was cut by a reset"),
             "{en}"
         );
         assert!(en.contains("down too: t2, t3"), "{en}");
         let fa = text::notices(true, &notes);
-        assert!(fa.contains("tcpmux بین Tehran و Frankfurt"), "{fa}");
+        assert!(fa.contains("tcp بین Tehran و Frankfurt"), "{fa}");
         assert!(fa.contains("احتمالاً: اتصال با یک ریست بریده شد"), "{fa}");
         assert!(fa.contains("t2، t3"), "{fa}");
     }
@@ -1593,6 +1644,32 @@ mod tests {
         assert!(en.contains("blocked for 1m 15s"), "{en}");
         let fa = text::notices(true, &notes);
         assert!(fa.contains("۱۳۲۰۰ از ۱۶۳۸۴"), "{fa}");
+    }
+
+    #[test]
+    fn a_moved_tunnel_says_only_what_changed() {
+        let way = |transport: &str, remote: Option<&str>| Way {
+            transport: transport.into(),
+            remote: remote.map(str::to_owned),
+        };
+        let say = |fa, from, to| {
+            let name = "t".into();
+            text::notices(fa, &[Notice::TunnelMoved { name, from, to }])
+        };
+        let (a, b) = (Some("1.1.1.1:1"), Some("[2001:db8::1]:1"));
+        let en = say(false, way("tcpmux", a), way("kcp", a));
+        assert!(en.contains("from tcp to kcp."), "{en}");
+        let en = say(false, way("tcpmux", a), way("kcp", None));
+        assert!(en.contains("from tcp to kcp."), "{en}");
+        let en = say(false, way("ws", a), way("ws", b));
+        assert!(
+            en.contains("from <code>1.1.1.1:1</code> to <code>[2001:db8::1]:1</code>"),
+            "{en}"
+        );
+        let en = say(false, way("ws", a), way("kcp", b));
+        assert!(en.contains("kcp at <code>[2001:db8::1]:1</code>"), "{en}");
+        let fa = say(true, way("ws", a), way("kcp", b));
+        assert!(fa.contains("به kcp روی <code>"), "{fa}");
     }
 
     #[test]

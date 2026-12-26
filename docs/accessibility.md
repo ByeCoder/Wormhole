@@ -24,8 +24,8 @@ themselves (they did not before).
 
 ## What the design does on purpose
 
-- **Every animation stops** under `prefers-reduced-motion` and with the low-power switch (the leaf
-  in the top bar); neither is needed to use anything.
+- **Every animation stops** under `prefers-reduced-motion` and with the low-power switch (in
+  *Settings* and in `Ctrl+K`); neither is needed to use anything.
 - **Colour is never the only sign.** A tunnel's state is written next to its dot, a failed step has
   a cross and the words, and traffic on the map is also in the table under it.
 - **Persian is not a translation added after:** the page turns right to left (`dir="rtl"`), code,

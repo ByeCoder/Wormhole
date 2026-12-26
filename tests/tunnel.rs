@@ -1095,20 +1095,34 @@ async fn mux_mismatch_is_rejected() {
 }
 
 /// Rough localhost throughput check: `cargo test --release -- --ignored --nocapture`.
+/// Rough localhost throughput check: `cargo test --release -- --ignored --nocapture`.
+///
+/// `WORMHOLE_BENCH_MIB` echoes less than 256 MiB per setup, and `WORMHOLE_BENCH_SETUPS`
+/// (names, comma-separated) runs only those setups: what CI's comparison with main uses
+/// (`scripts/bench-compare.sh`).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn throughput() {
     wormhole::allocator::tune();
+    let mib: usize = std::env::var("WORMHOLE_BENCH_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let only = std::env::var("WORMHOLE_BENCH_SETUPS").unwrap_or_default();
+    let only: Vec<&str> = only.split(',').filter(|s| !s.is_empty()).collect();
     for &(name, setup) in ALL_SETUPS {
+        if !only.is_empty() && !only.contains(&name) {
+            continue;
+        }
         let target = echo_server().await;
         let tunnel = start(setup, TOKEN, TOKEN, target).await;
-        let payload = pattern(256 * 1024 * 1024);
+        let payload = pattern(mib * 1024 * 1024);
         let start = Instant::now();
         let got = echo_roundtrip(tunnel.user_port, &payload).await.unwrap();
         let secs = start.elapsed().as_secs_f64();
         assert_eq!(got.len(), payload.len());
         let mbps = (payload.len() as f64 * 8.0) / secs / 1e6;
-        println!("{name}: 256 MiB echoed in {secs:.2}s = {mbps:.0} Mbit/s each way");
+        println!("{name}: {mib} MiB echoed in {secs:.2}s = {mbps:.0} Mbit/s each way");
     }
 }
 

@@ -17,8 +17,13 @@ export interface ArrangeItem {
   name: string;
   badge?: ReactNode;
   sub: ReactNode;
-  state: "up" | "down" | "off";
-  label: string;
+  /** Its state and the words for it; left out where a row has none. */
+  state?: "up" | "down" | "off";
+  label?: string;
+  /** The name is an address: in the code font, left to right. */
+  mono?: boolean;
+  /** Takes the row off the list. */
+  remove?: () => void;
 }
 
 /** The servers as rows to put in order. */
@@ -196,7 +201,7 @@ export function ArrangeList({ items, order, onOrder, hint }: { items: ArrangeIte
           return (
             <li
               key={id}
-              className={`arr-row ${dragging === id ? "is-dragging" : ""} ${s.state === "up" ? "" : "is-off"}`}
+              className={`arr-row ${dragging === id ? "is-dragging" : ""} ${!s.state || s.state === "up" ? "" : "is-off"}`}
               ref={(el) => {
                 if (el) rows.current.set(id, el);
                 else rows.current.delete(id);
@@ -219,12 +224,14 @@ export function ArrangeList({ items, order, onOrder, hint }: { items: ArrangeIte
               </span>
               <div className="arr-id">
                 <div className="arr-name">
-                  <span>{s.name}</span>
+                  <span className={s.mono ? "mono" : undefined} dir={s.mono ? "ltr" : undefined} title={s.mono ? s.name : undefined}>
+                    {s.name}
+                  </span>
                   {s.badge}
                 </div>
                 <div className="arr-sub">{s.sub}</div>
               </div>
-              <StatePill state={s.state} label={s.label} />
+              {s.state && <StatePill state={s.state} label={s.label ?? ""} />}
               <span className="arr-moves">
                 <button className="arr-move" type="button" data-part="up" disabled={i === 0} aria-label={t("arr.up", { name: s.name })} title={t("arr.upKey")} onClick={() => move(id, -1, "up")}>
                   <Icon name="up" size={18} />
@@ -240,6 +247,11 @@ export function ArrangeList({ items, order, onOrder, hint }: { items: ArrangeIte
                 >
                   <Icon name="down" size={18} />
                 </button>
+                {s.remove && (
+                  <button className="arr-move" type="button" data-part="remove" aria-label={t("arr.remove", { name: s.name })} title={t("arr.remove", { name: s.name })} onClick={s.remove}>
+                    <Icon name="x" size={18} />
+                  </button>
+                )}
               </span>
             </li>
           );

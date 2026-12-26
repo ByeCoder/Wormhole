@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
-import type { Page } from "@playwright/test";
+import type { FrameLocator, Page } from "@playwright/test";
 
 const B = "/Wormhole";
 const PAGES = [
@@ -27,9 +27,10 @@ for (const theme of ["night", "dawn"] as const) {
   for (const path of PAGES) {
     test(`${path} passes axe (${theme})`, async ({ page }) => {
       await open(page, path, theme);
-      // The hero and its scroll are pictures with no words in them.
+      // The hero and its scroll are pictures with no words in them; the demo has its own tests.
       const r = await new AxeBuilder({ page })
         .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"])
+        .exclude("iframe")
         .exclude("[data-hero-canvas]")
         .analyze();
       expect(r.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(" | ")}`)).toEqual([]);
@@ -197,9 +198,94 @@ for (const theme of ["night", "dawn"] as const) {
 }
 
 
+/** Signs in to the demo with its password. */
+async function signIn(demo: FrameLocator) {
+  await demo.locator("#pw").fill("wormhole");
+  await demo.locator("form button[type=submit]").click();
+  await expect(demo.locator("#app.is-on")).toBeVisible({ timeout: 15_000 });
+}
+
+for (const [path, lang, dir, wizard, theme] of [
+  ["/try/", "en", "ltr", "New tunnel", "dawn"],
+  ["/fa/try/", "fa", "rtl", "تانل تازه", "night"],
+] as const) {
+  test(`the demo is the panel, in the page's language and theme (${lang}, ${theme})`, async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (e) => errors.push(String(e)));
+    await open(page, path, theme);
+    const demo = page.frameLocator("iframe");
+    await expect(demo.locator("html")).toHaveAttribute("dir", dir);
+    await expect(demo.locator("html")).toHaveAttribute("lang", lang);
+    await expect(demo.locator("html")).toHaveAttribute("data-theme", theme);
+    await page.locator("iframe").evaluate((f) => f.scrollIntoView({ block: "end" }));
+    await demo.locator(`.demo-note[lang=${lang}]`).click({ trial: true });
+    await signIn(demo);
+    await expect(demo.locator(".t-row")).toHaveCount(6);
+    await demo.locator(".rail-item").nth(2).click();
+    await demo.getByRole("button", { name: wizard }).click();
+    const steps = demo.locator(".wizard .steps li");
+    await expect(steps).toHaveCount(5);
+    const picks = demo.locator(".wizard .pick-list");
+    await picks.nth(0).getByRole("radio").nth(0).click();
+    await picks.nth(1).getByRole("radio").nth(3).click();
+    const next = demo.locator(".wz-foot .btn-primary");
+    await next.click();
+    await next.click();
+    await next.click();
+    await demo.locator("#wz-ports").fill("5555");
+    await next.click();
+    await next.click();
+    await expect(demo.locator(".wizard .steps li.done")).toHaveCount(5, { timeout: 20_000 });
+    await next.click();
+    await expect(demo.locator("table.tunnels tbody tr")).toHaveCount(7);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("the demo fits a phone, with its bar at the bottom", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto(`${B}/demo/index.html?lang=fa`);
+  const demo = page.locator("body");
+  await demo.locator("#pw").fill("wormhole");
+  await demo.locator("form button[type=submit]").click();
+  await expect(demo.locator("#app.is-on")).toBeVisible({ timeout: 15_000 });
+  for (const at of ["map", "servers", "tunnels", "tunnels/backup", "networks", "logs", "settings/bak"]) {
+    await page.goto(`${B}/demo/index.html?lang=fa#/${at}`);
+    await expect(demo.locator(".page.is-on")).toBeVisible();
+    const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+    expect(over, `${at} is wider than the phone by ${over}px`).toBeLessThanOrEqual(1);
+  }
+  const bar = await demo.locator(".rail").boundingBox();
+  expect(bar!.y).toBeGreaterThan(700);
+});
+
 test("a page that is not there says so, with a way out", async ({ page }) => {
   const r = await page.goto(`${B}/docs/no-such-page/`);
   expect(r?.status()).toBe(404);
   await expect(page.getByRole("heading", { name: "This page is not here." })).toBeVisible();
 });
+
+for (const [path, next, total] of [
+  ["/docs/tour/", "Next", "9 of 9"],
+  ["/fa/docs/tour/", "بعدی", "9 از 9"],
+] as const) {
+  test(`the guided tour signs in and rings something at every step (${path})`, async ({ page }) => {
+    await open(page, path);
+    const demo = page.frameLocator("iframe");
+    await expect(demo.locator("#login.is-on")).toBeVisible({ timeout: 15_000 });
+    await expect(demo.locator(".login-field.tour-hi")).toBeVisible();
+    for (const ring of [".map-card", ".btn-primary", ".btn-primary", ".wz-step", ".diagnosis", ".log-card", "#set-bak", ".search-btn"]) {
+      await page.getByRole("button", { name: next }).click();
+      await expect(demo.locator(`${ring}.tour-hi`)).toBeVisible({ timeout: 15_000 });
+      await expect(demo.locator(".tour-hi")).toHaveCount(1);
+    }
+    await expect(demo.locator(".wizard")).toHaveCount(0);
+    await expect(page.locator("[data-count]")).toContainText(total);
+    await page.locator("[data-step='4'] .tour-head").click();
+    await expect(demo.locator(".wizard")).toBeVisible();
+    await page.locator("[data-step='3'] .tour-head").click();
+    await expect(demo.locator(".page-band .btn-primary.tour-hi")).toBeVisible();
+    await expect(demo.locator(".wizard")).toHaveCount(0);
+  });
+}
 

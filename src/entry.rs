@@ -25,7 +25,7 @@ use crate::proxy_header::ProxyHeader;
 use crate::relay::{relay, relay_stream, Counters};
 #[cfg(feature = "quic")]
 use crate::session::quic::{accept_sessions, QuicSession};
-use crate::session::{is_full, maintain, ResetReason, Session, SessionPool};
+use crate::session::{is_full, maintain, ResetReason, Session, SessionPool, Via};
 use crate::stats::{ForwardStats, ProbeOutcome, Stats};
 #[cfg(feature = "quic")]
 use crate::transport::quic::{QuicDialer, QuicListener, QuicSettings};
@@ -103,10 +103,11 @@ pub async fn run(config: Config) -> Result<()> {
                     spread = mux.spread,
                     "entry: direct mode with mux, keeping sessions to the exit side"
                 );
+                let remotes: Vec<&str> = config.remotes().collect();
                 let dialers = auto::dialers(
                     &transport,
                     &config.tunnel.token,
-                    remote,
+                    &remotes,
                     &tuning,
                     config.tunnel.transport == TransportKind::Auto,
                     mux.spread,
@@ -224,7 +225,7 @@ pub async fn run(config: Config) -> Result<()> {
 
     for (forward, counters) in config.forward.iter().zip(&stats.forwards) {
         if forward.protocol.has_tcp() {
-            let listener = TcpListener::bind(&forward.listen)
+            let listener = crate::listen::tcp(&forward.listen)
                 .await
                 .with_context(|| format!("failed to listen on forward port {}", forward.listen))?;
             let (entry, forward, counters) = (entry.clone(), forward.clone(), counters.clone());
@@ -315,7 +316,7 @@ async fn quic_into(
                 };
                 let (lifetime, link) = (mux.max_lifetime, stats.peer.clone());
                 tasks.spawn(async move {
-                    maintain("the exit side", link, connect, lifetime, move |s| {
+                    maintain("the exit side", link, connect, lifetime, None, move |s| {
                         pool.add(s)
                     })
                     .await;
@@ -383,6 +384,21 @@ fn keep_sessions(
     lifetime: Option<Duration>,
 ) {
     let wait = tuning.dial_timeout + tuning.handshake_timeout;
+    let (p, s, link) = (pool.clone(), sessions.clone(), stats.peer.clone());
+    let come_back = dialer.come_back(crypto.clone(), move |over, via| {
+        let session = MuxSession::over(over, Side::Client, s.clone());
+        session.set_via(via);
+        let session = Arc::new(Session::Kmux(session));
+        link.session_up(&session);
+        p.add(session.clone());
+        session
+    });
+    if let Some(come_back) = come_back {
+        tasks.spawn(async move {
+            come_back.await;
+            Ok(())
+        });
+    }
     for _ in 0..n {
         let (dialer, crypto, pool, sessions) = (
             dialer.clone(),
@@ -390,20 +406,22 @@ fn keep_sessions(
             pool.clone(),
             sessions.clone(),
         );
+        let (moves, watcher) = (dialer.moves(), dialer.clone());
         let connect = move || {
             let (dialer, crypto, sessions) = (dialer.clone(), crypto.clone(), sessions.clone());
             async move {
                 let (link, via) = dialer.connect(&crypto, wait).await?;
                 let session = MuxSession::over(link, Side::Client, sessions);
                 if let Some(via) = via {
-                    session.set_transport(via);
+                    session.set_via(via);
                 }
                 Ok(Session::Kmux(session))
             }
         };
         let link = stats.peer.clone();
         tasks.spawn(async move {
-            maintain("the exit side", link, connect, lifetime, move |s| {
+            maintain("the exit side", link, connect, lifetime, moves, move |s| {
+                watcher.watch(&s);
                 pool.add(s)
             })
             .await;
@@ -429,7 +447,7 @@ fn accept_into_pool(
     let on_link = move |link: Link, peer: SocketAddr| {
         let session = MuxSession::over(link, Side::Client, sessions.clone());
         if !via.is_empty() {
-            session.set_transport(via);
+            session.set_via(Via::accepted(via));
         }
         let session = Arc::new(Session::Kmux(session));
         link_stats.session_up(&session);
@@ -558,7 +576,8 @@ async fn accept_users(
     let open = encode_open(Open::tcp(forward.target.clone()));
     loop {
         let (user, peer) = match listener.accept().await {
-            Ok(v) => v,
+            // A user over IPv4 on a dual-stack socket comes as `::ffff:a.b.c.d`: the IPv4 one.
+            Ok((user, peer)) => (user, SocketAddr::new(peer.ip().to_canonical(), peer.port())),
             Err(e) => {
                 warn!(error = %e, listen = %forward.listen, "user accept failed");
                 sleep(Duration::from_millis(100)).await;

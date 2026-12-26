@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.3.0 - 2026-12-26
+
+- **`smart` (`auto`) with multiple fallback addresses and automatic failback.** A `smart`
+  (`transport = "auto"`) tunnel can now dial up to four ordered addresses of the other side
+  (`remote` plus up to three `fallback_remotes`: IPv6, IPv4, and private network links), with
+  staggered 2-second parallel attempts so a silent path costs seconds rather than a full
+  timeout. A route that drops twice in a row within a minute is put aside with exponential
+  backoff (10 minutes up to 2 hours; cleared after 10 minutes stable), while earlier
+  preferred routes are probed every 10 minutes and adopted cleanly for new connections once
+  they hold for 30 seconds — leaving open connections undisturbed. `wormhole status`
+  (`peer.remote`), the panel and Telegram (`🔀 Tunnel moved from … to …`) report the active
+  route and every switch. Guide: [Transports](docs/transports.md#more-than-one-address).
+- **Dual-stack forwarded ports & adaptive Linux UDP batching.** A forwarded port configured
+  on `0.0.0.0:PORT` now listens on `[::]:PORT` with IPv4-mapped support (falling back to IPv4
+  if IPv6 is disabled on the host), so users reach the entry over both IPv4 and IPv6 without
+  doubling rules. On Linux, forwarded UDP ports and `kcp` now use `recvmmsg` / `sendmmsg`
+  batching (adaptive 8 × 64 KiB receive slots on UDP forwards with single-lock flow
+  admission, and up to 64 packets per syscall on KCP with RAII batch flushing).
+- **Automatic kernel network tuning.** `wormhole-manager` applies `/etc/sysctl.d/90-wormhole.conf`
+  on install and update (BBR with `fq`, 32 MiB socket buffer caps without lowering larger user
+  values, TCP Fast Open and MTU probing), saving previous values to
+  `/etc/wormhole/sysctl-before.conf`. Manage or revert anytime with
+  `wormhole-manager tune [on | off | status]` (menu item 11) or skip with `WORMHOLE_NO_TUNE=1`.
+  Guide: [Network tuning](docs/manager.md#network-tuning).
+- **Install and update without GitHub.** `wormhole-manager` accepts `--file ARCHIVE` (or
+  `WORMHOLE_ARCHIVE` / an archive placed beside the script) for `install`, `update` and
+  `--agent`, verifying `.sha256` and `.sig` offline and caching the verified release in
+  `/var/lib/wormhole-panel/updates/` so the panel can still push one-click updates to all its
+  agents over their existing tunnel links. Guide: [Without GitHub](docs/offline.md).
+- **One-click VPN presets & guide.** The tunnel wizard and editor have one-click port presets
+  for OpenVPN, WireGuard / AmneziaWG, L2TP/IPsec, IKEv2 and VLESS / Xray, paired with a full
+  [VPNs guide](docs/vpn.md) covering protocol selection and inner MTU sizing.
+- **Panel polish, PWA, 10+ tunnel planet map & live demo.**
+  - **No-flash inline boot screen** hashed into the panel's Content-Security-Policy (`sha256-…`),
+    painting in the saved theme and language before the JS bundle finishes loading.
+  - **Installable PWA & mobile *More* sheet** (`app.webmanifest`, home-screen icons, bottom
+    sheet navigation on phones).
+  - **Readable 10+ tunnel map:** quieter background arcs when many tunnels share the globe,
+    parallel arc separation, hover focus dimming, and tap-to-inspect on touch screens.
+  - **Live panel demo & guided tour** built directly from `panel/web` with simulated sample
+    data (`/try/` and `/docs/tour/`), so the website's demo is always the real panel.
+- **Fuzzing suite & protocol hardening.** Added 8 `cargo-fuzz` targets (`fuzz/`) and
+  deterministic regression tests (`tests/robustness.rs`, [Fuzzing](docs/fuzzing.md)) plus a
+  [Profiling guide](docs/profiling.md) and `scripts/bench-compare.sh`. Fixed a datagram
+  replay-window wrap at `u64::MAX` (`src/crypto/datagram.rs`) and inserted Paqet's `OUTPUT`
+  RST-drop rule before `INPUT ACCEPT` (`src/transport/paqet/firewall.rs`) so early kernel RSTs
+  cannot escape during startup.
+
 ## 1.2.5 - 2026-11-19
 
 - **DNS through resolvers.** `transport = "dns"` with `[tunnel.dns]` goes through ordinary

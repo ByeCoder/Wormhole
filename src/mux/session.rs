@@ -40,6 +40,7 @@ use tokio::time::{interval, Instant, MissedTickBehavior};
 use super::frame::{self, FrameType, Header, HEADER_LEN};
 use super::{ResetReason, SessionConfig, Side};
 use crate::channel::DatagramPath;
+use crate::session::Via;
 
 /// Credit every stream starts with in both directions, before any `WINDOW` frame.
 pub const INITIAL_WINDOW: u64 = 64 * 1024;
@@ -57,6 +58,8 @@ const READ_CHUNK: usize = 64 * 1024;
 /// waiting in a stream's queue does not keep a whole read buffer alive; larger ones are
 /// shared without copying.
 const COPY_BELOW: usize = 4 * 1024;
+/// Why a session is closed that this side closed itself.
+const CLOSED_LOCALLY: &str = "closed locally";
 /// Stop answering pings when this much control data is already queued.
 const MAX_CONTROL_BACKLOG: usize = 64 * 1024;
 /// Upper bound on a stream's send credit; more means the peer is broken.
@@ -599,8 +602,8 @@ impl Batch {
 pub struct MuxSession {
     shared: Arc<Shared>,
     incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<(MuxStream, Bytes)>>,
-    /// The transport it runs over, when something wants to tell (`auto` does).
-    transport: std::sync::OnceLock<&'static str>,
+    /// The way it took to the other side, for an `auto` or `multi` tunnel.
+    via: std::sync::OnceLock<Via>,
     /// Where its streams and bytes are counted, once set.
     usage: std::sync::OnceLock<std::sync::Arc<crate::session::TransportUsage>>,
 }
@@ -706,7 +709,7 @@ impl MuxSession {
         Self {
             shared,
             incoming: tokio::sync::Mutex::new(rx),
-            transport: std::sync::OnceLock::new(),
+            via: std::sync::OnceLock::new(),
             usage: std::sync::OnceLock::new(),
         }
     }
@@ -720,14 +723,29 @@ impl MuxSession {
         self.usage.get()
     }
 
-    /// Notes which transport this session runs over (once; later calls change nothing).
-    pub fn set_transport(&self, name: &'static str) {
-        let _ = self.transport.set(name);
+    /// Notes which way this session took (once; later calls change nothing).
+    pub fn set_via(&self, via: Via) {
+        let _ = self.via.set(via);
     }
 
-    /// The transport noted by [`MuxSession::set_transport`], if any.
+    /// Notes which transport this session runs over (once; later calls change nothing).
+    pub fn set_transport(&self, name: &'static str) {
+        let _ = self.via.set(Via::accepted(name));
+    }
+
+    /// The way noted by [`MuxSession::set_via`], if any.
+    pub fn via(&self) -> Option<&Via> {
+        self.via.get()
+    }
+
+    /// The transport noted by [`MuxSession::set_via`] or [`MuxSession::set_transport`], if any.
     pub fn transport(&self) -> Option<&'static str> {
-        self.transport.get().copied()
+        self.via.get().map(|v| v.transport)
+    }
+
+    /// Whether [`MuxSession::close`] ended it, rather than the peer or the network.
+    pub fn closed_locally(&self) -> bool {
+        self.shared.lock().closed.as_deref() == Some(CLOSED_LOCALLY)
     }
 
     /// Opens a stream. `syn` (the open request) and any data written right away are sent
@@ -840,7 +858,7 @@ impl MuxSession {
     }
 
     pub fn close(&self) {
-        self.shared.close("closed locally".into());
+        self.shared.close(CLOSED_LOCALLY.into());
     }
 
     /// Stops new streams, waits for the existing ones to finish, then closes the session.

@@ -265,11 +265,26 @@ impl Peer {
             let ok = last_ok.is_some_and(|ok| last_error.as_ref().map_or(true, |(e, _)| ok > *e));
             (ok, if ok { last_ok } else { None })
         };
-        // The transports the live sessions run over (only an `auto` tunnel names them).
+        // The ways the live sessions took (`auto` and `multi` tunnels name them). One that
+        // only finishes its streams says nothing about where the tunnel is now, unless it is
+        // all there is.
+        let settled = sessions.iter().any(|(_, s)| !s.is_draining());
+        let active = || {
+            sessions
+                .iter()
+                .filter(|(_, s)| !settled || !s.is_draining())
+        };
         let mut via: Vec<&'static str> =
-            sessions.iter().filter_map(|(_, s)| s.transport()).collect();
+            active().filter_map(|(_, s)| s.transport()).collect();
         via.sort_unstable();
         via.dedup();
+        let mut remotes: Vec<&str> = active()
+            .filter_map(|(_, s)| s.via())
+            .map(|v| &*v.remote)
+            .filter(|r| !r.is_empty())
+            .collect();
+        remotes.sort_unstable();
+        remotes.dedup();
         let rtts: Vec<Duration> = sessions.iter().filter_map(|(_, s)| s.rtt()).collect();
         let rtt_ms = (!rtts.is_empty()).then(|| {
             let mean = rtts.iter().sum::<Duration>() / rtts.len() as u32;
@@ -305,6 +320,7 @@ impl Peer {
         PeerStatus {
             by_transport,
             transport: (!via.is_empty()).then(|| via.join("+")),
+            remote: (!remotes.is_empty()).then(|| remotes.join(" + ")),
             connected,
             sessions: mux.then_some(sessions.len() as u64),
             sessions_wanted: (mux && self.wanted > 0).then_some(self.wanted),
@@ -604,6 +620,10 @@ pub struct PeerStatus {
     /// they differ); `null` for the other transports and while down.
     #[serde(default)]
     pub transport: Option<String>,
+    /// An `auto` tunnel's dialing side: the address of the other side its live sessions use
+    /// now; `null` on the accepting side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
     pub connected: bool,
     /// Live sessions; `null` without mux.
     pub sessions: Option<u64>,

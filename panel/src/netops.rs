@@ -775,21 +775,24 @@ async fn switch_family(hub: &Hub, op: &str, link: Link, ipv6: bool) -> Result<()
     Ok(())
 }
 
-/// Whether `link` may go. A tunnel that listens on or dials one of its addresses keeps it in
-/// use (`in_use:TUNNEL`). So does a server whose agent reaches the panel through it, or that
-/// the panel dials across it (`agent_uses:SERVER`): the panel would lose the only way it has
-/// to ask that server anything. `force` lets the link go anyway when that server is offline
-/// (it may be gone for good, and the admin must never be left unable to delete).
+/// Whether `link` may go. A tunnel that listens on or dials one of its addresses (or may, as
+/// one of its other addresses) keeps it in use (`in_use:TUNNEL`). So does a server whose agent
+/// reaches the panel through it, or that the panel dials across it (`agent_uses:SERVER`): the
+/// panel would lose the only way it has to ask that server anything. `force` lets the link go
+/// anyway when that server is offline (it may be gone for good, and the admin must never be
+/// left unable to delete).
 fn may_go(hub: &Hub, link: &Link, views: &[crate::hub::ServerView], force: bool) -> Result<()> {
     for server in views {
         for t in &server.tunnels {
-            let uses = |addr: &Option<String>| {
-                addr.as_deref().is_some_and(|a| {
-                    a.rsplit_once(':')
-                        .is_some_and(|(h, _)| h == link.addr_a || h == link.addr_b)
-                })
+            let uses = |addr: &String| {
+                addr.rsplit_once(':')
+                    .is_some_and(|(h, _)| h == link.addr_a || h == link.addr_b)
             };
-            if uses(&t.info.listen) || uses(&t.info.remote) {
+            if (t.info.listen.iter())
+                .chain(&t.info.remote)
+                .chain(&t.info.fallback_remotes)
+                .any(uses)
+            {
                 bail!("in_use:{}", t.info.name);
             }
         }
@@ -907,6 +910,7 @@ mod tests {
             profile: None,
             listen: "0.0.0.0:3080".into(),
             dial: String::new(),
+            fallbacks: Vec::new(),
             pool: None,
             ws_path: None,
             ws_mode: None,

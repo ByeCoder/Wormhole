@@ -24,6 +24,24 @@ use quic::{QuicSession, QuicStream};
 pub use crate::mux::ResetReason;
 pub use manager::{is_full, maintain, SessionPool};
 
+/// The way a session of an `auto` or `multi` tunnel took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Via {
+    pub transport: &'static str,
+    /// The address dialed; empty on the accepting side, which does not know it.
+    pub remote: Arc<str>,
+}
+
+impl Via {
+    /// What the accepting side (or a single-address member) knows: the transport.
+    pub fn accepted(transport: &'static str) -> Self {
+        Self {
+            transport,
+            remote: "".into(),
+        }
+    }
+}
+
 /// What went over the sessions of one transport of an `auto` or `multi` tunnel, since the
 /// tunnel started: shared by all its sessions (see [`crate::stats::Peer::session_up`]).
 #[derive(Debug, Default)]
@@ -56,6 +74,14 @@ impl Session {
         match self {
             Self::Kmux(s) => s.transport(),
             Self::Quic(s) => s.transport(),
+        }
+    }
+
+    /// The way an `auto` tunnel's session took; `None` for the other tunnels.
+    pub fn via(&self) -> Option<&Via> {
+        match self {
+            Self::Kmux(s) => s.via(),
+            Self::Quic(_) => None,
         }
     }
 
@@ -159,6 +185,14 @@ impl Session {
         match self {
             Self::Kmux(s) => s.close_reason(),
             Self::Quic(s) => s.close_reason(),
+        }
+    }
+
+    /// Whether this side closed the session on purpose (not the peer or the network).
+    pub fn closed_locally(&self) -> bool {
+        match self {
+            Self::Kmux(s) => s.closed_locally(),
+            Self::Quic(_) => false,
         }
     }
 

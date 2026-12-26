@@ -44,8 +44,8 @@ the sign-in is hardened.
 2. **The API's answers had none of the browser hardening headers** (only the web app's files did).
    Every answer under the secret path now has `Cache-Control: no-store`, `X-Content-Type-Options`,
    `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, a Content-Security-Policy (`default-src
-   'none'` for the API; for the app, scripts, connections, fonts and styles only from itself, no
-   objects, no framing), HSTS, and cross-origin and permissions policies. The 404 for any other
+   'none'` for the API; for the app, scripts only from itself plus the SHA-256 hash of its small
+   first-paint boot script, connections, fonts and styles from itself, no objects, no framing), HSTS, and cross-origin and permissions policies. The 404 for any other
    address is left exactly as nginx's.
 3. **The database's permissions depended on whoever started the panel.** It holds the agents' keys.
    It is now `0600` in a `0700` folder whatever the umask.

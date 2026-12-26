@@ -1,0 +1,112 @@
+/* The first paint (boot.html). It stands in the page itself, so it is there before app.css is;
+   it knows nothing of the tokens. Deep space Night unless <html> says Dawn (boot.js). */
+html { color-scheme: dark; background: #04020f; }
+html[data-theme="dawn"] { color-scheme: light; background: #f1eeff; }
+body { margin: 0; }
+#boot {
+  --bg: radial-gradient(70% 60% at 50% 44%, #1c0c46 0%, #090420 55%, #04020f 100%);
+  --word: #f1efff;
+  --sub: #a9a4d6;
+  --say: #d8d4f8;
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: var(--bg) !important;
+}
+html[data-theme="dawn"] #boot {
+  --bg: radial-gradient(70% 60% at 50% 44%, #e5dcff 0%, #f1eeff 60%, #faf9ff 100%);
+  --word: #160b42;
+  --sub: #5c4f94;
+  --say: #33276a;
+}
+.b-wrap {
+  display: grid;
+  justify-items: center;
+  gap: 18px;
+  padding: 24px;
+  text-align: center;
+  font-family: "Poppins", "Kalameh", system-ui, "Segoe UI", Tahoma, sans-serif;
+}
+.b-planet {
+  width: min(210px, 48vw);
+  height: min(210px, 48vw);
+  overflow: visible;
+}
+.b-brand {
+  display: grid;
+  gap: 4px;
+  color: var(--word);
+  font-size: 26px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.b-brand small {
+  color: var(--sub);
+  font-size: 13px;
+  font-weight: 500;
+}
+.b-sub-en { display: none; }
+html[lang="en"] .b-sub-fa { display: none; }
+html[lang="en"] .b-sub-en { display: inline; }
+.b-say {
+  position: absolute;
+  inset: auto 0 max(6vh, env(safe-area-inset-bottom));
+  display: grid;
+  justify-items: center;
+  gap: 14px;
+  padding: 0 24px;
+  color: var(--say);
+  font: 500 15px/1.7 "Poppins", "Kalameh", system-ui, "Segoe UI", Tahoma, sans-serif;
+  text-align: center;
+}
+.b-say p, .b-no { max-width: 34em; margin: 0; text-wrap: balance; }
+.b-say button {
+  min-height: 44px;
+  padding: 0 24px;
+  border: 0;
+  border-radius: 10px;
+  background: linear-gradient(110deg, #22f3ff, #8b5cff 55%, #ff3fd8);
+  color: #05031a;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.b-say button:focus-visible { outline: 2px solid #22f3ff; outline-offset: 3px; }
+.b-say button[hidden] { display: none; }
+.b-no {
+  position: absolute;
+  inset: auto 0 6vh;
+  margin: auto;
+  padding: 0 24px;
+  color: var(--say);
+  text-align: center;
+  font: 15px/1.7 system-ui, Tahoma, sans-serif;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-low="1"]) .b-beam {
+    stroke-dasharray: 220;
+    animation: b-shoot 1.4s cubic-bezier(.3, .8, .3, 1) infinite alternate;
+  }
+  html:not([data-low="1"]) .b-ring {
+    transform-origin: 128px 148px;
+    animation: b-tilt 4.6s ease-in-out infinite alternate;
+  }
+  html:not([data-low="1"]) .b-halo {
+    animation: b-pulse 2.8s ease-in-out infinite;
+  }
+}
+@keyframes b-shoot { from { stroke-dashoffset: 180; opacity: .55; } to { stroke-dashoffset: 0; opacity: 1; } }
+@keyframes b-tilt { from { transform: rotate(-2deg) scale(.99); } to { transform: rotate(2deg) scale(1.01); } }
+@keyframes b-pulse { 50% { opacity: .55; } }
+
+#boot.is-off { pointer-events: none; opacity: 0; transition: opacity .42s ease-out; }
+#boot.is-off .b-wrap { transform: scale(1.08); transition: transform .42s cubic-bezier(.4, 0, .6, 1); }
+html[data-low="1"] #boot.is-off,
+html[data-low="1"] #boot.is-off .b-wrap { transform: none; transition-duration: .12s; }
+@media (prefers-reduced-motion: reduce) {
+  #boot.is-off, #boot.is-off .b-wrap { transform: none !important; transition-duration: .12s !important; }
+}

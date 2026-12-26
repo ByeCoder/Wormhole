@@ -15,7 +15,8 @@
 //! A tunnel can also be connected and still let no one through: every stream taken, or
 //! the target down. The entry side's health probe finds that ([`ProbeStatus`]); a few
 //! failed probes in a row are told like a tunnel going down. A tunnel whose streams are
-//! nearly all taken is told about once, before it gets there.
+//! nearly all taken is told about once, before it gets there. An `auto` tunnel that has
+//! moved to another transport or address, and stayed there, is told about too.
 //!
 //! No clock and no network in here: `step` is given the time, so it is tested directly.
 
@@ -36,6 +37,9 @@ pub const STARTUP_GRACE: i64 = 60;
 /// Failed health probes in a row (15 s apart) before a tunnel counts as letting no one
 /// through.
 const BLOCKED_AFTER: u32 = 3;
+/// How long an `auto` tunnel has to stay on another transport or address before that is
+/// told about.
+const MOVED_AFTER: i64 = 30;
 /// Share of the streams in use, in tenths, at which a tunnel is told to be nearly full,
 /// and below which it may be told again.
 const BUSY_AT: u64 = 8;
@@ -104,6 +108,12 @@ pub enum Notice {
         name: String,
         blocked_secs: i64,
     },
+    /// An `auto` tunnel uses another transport or another address of the other server now.
+    TunnelMoved {
+        name: String,
+        from: Way,
+        to: Way,
+    },
     /// Most of the tunnel's streams are in use: soon new connections will wait and fail.
     TunnelBusy {
         name: String,
@@ -118,6 +128,32 @@ pub enum Notice {
         limit: u64,
         full: bool,
     },
+}
+
+/// What an `auto` tunnel's connections use: the transport, and the address they go to (not
+/// known from an older dialing side).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Way {
+    pub transport: String,
+    pub remote: Option<String>,
+}
+
+impl Way {
+    /// Whether nothing says that the two differ.
+    fn same(&self, other: &Self) -> bool {
+        let places = self.remote.as_ref().zip(other.remote.as_ref());
+        self.transport == other.transport && places.map_or(true, |(a, b)| a == b)
+    }
+}
+
+/// The way an `auto` tunnel is known to use, and another one it has been seen on since.
+#[derive(Debug)]
+struct Route {
+    /// The server that dials and the addresses it has: when they change the tunnel was
+    /// edited, and its next way is nothing to tell about.
+    setup: Vec<String>,
+    way: Way,
+    next: Option<(Way, i64)>,
 }
 
 /// A subject that is down, since when, and whether the user was told.
@@ -154,6 +190,8 @@ pub struct Alerter {
     busy: HashSet<String>,
     /// Nearly full tunnels found by the last look, to be told.
     busy_due: Vec<Notice>,
+    /// The way each connected `auto` tunnel uses.
+    routes: HashMap<String, Route>,
     /// When each subject was last announced down.
     announced: HashMap<String, VecDeque<i64>>,
     /// Subjects called unstable: their messages are held back.
@@ -179,6 +217,7 @@ impl Alerter {
             blocked: HashMap::new(),
             busy: HashSet::new(),
             busy_due: Vec::new(),
+            routes: HashMap::new(),
             announced: HashMap::new(),
             unstable: HashSet::new(),
             recoveries: Vec::new(),
@@ -192,6 +231,7 @@ impl Alerter {
         self.look_at_servers(views, now);
         self.look_at_tunnels(views, now);
         self.look_at_health(views, now);
+        self.look_at_routes(views, now);
 
         let mut out = Vec::new();
         if now >= self.started + STARTUP_GRACE {
@@ -282,6 +322,7 @@ impl Alerter {
             if rules.tunnels {
                 out.append(&mut self.busy_due);
             }
+            out.extend(self.moves(now).into_iter().filter(|_| rules.tunnels));
         }
         // Found nearly full while nothing is said: not told late.
         self.busy_due.clear();
@@ -526,6 +567,75 @@ impl Alerter {
         self.busy.retain(|k| present.contains(k.as_str()));
     }
 
+    /// The transport and address of each `auto` tunnel, as its dialing side says (that is the
+    /// side that chooses). While it moves its connections use both: that is no way of its own.
+    fn look_at_routes(&mut self, views: &[ServerView], now: i64) {
+        for s in views.iter().filter(|s| s.online) {
+            for t in s.tunnels.iter().filter(|t| t.info.transport == "auto") {
+                let (Some(remote), Some(peer)) = (
+                    &t.info.remote,
+                    (t.info.status.as_ref())
+                        .map(|st| &st.peer)
+                        .filter(|p| p.connected),
+                ) else {
+                    continue;
+                };
+                let Some(transport) = peer.transport.clone().filter(|v| !v.contains('+')) else {
+                    continue;
+                };
+                let way = Way {
+                    transport,
+                    remote: peer.remote.clone(),
+                };
+                let setup: Vec<String> = [&s.id, remote]
+                    .into_iter()
+                    .chain(&t.info.fallback_remotes)
+                    .cloned()
+                    .collect();
+                match self.routes.get_mut(&t.info.name) {
+                    Some(r) if r.setup == setup => {
+                        if r.way.same(&way) {
+                            // (An agent that was updated says the address from then on.)
+                            (r.way, r.next) = (way, None);
+                        } else if !r.next.as_ref().is_some_and(|(n, _)| *n == way) {
+                            r.next = Some((way, now));
+                        }
+                    }
+                    _ => {
+                        let next = None;
+                        self.routes
+                            .insert(t.info.name.clone(), Route { setup, way, next });
+                    }
+                }
+            }
+        }
+        // One that is gone, or is not `auto` any more.
+        let autos: HashSet<&str> = views
+            .iter()
+            .flat_map(|s| &s.tunnels)
+            .filter(|t| t.info.transport == "auto")
+            .map(|t| t.info.name.as_str())
+            .collect();
+        self.routes.retain(|k, _| autos.contains(k.as_str()));
+    }
+
+    /// The tunnels that have been on another way for [`MOVED_AFTER`]. One that moves again
+    /// and again is left alone without a word: it is connected, which is what counts.
+    fn moves(&mut self, now: i64) -> Vec<Notice> {
+        let mut due: Vec<(String, Way, Way)> = Vec::new();
+        for (name, r) in &mut self.routes {
+            if let Some((way, _)) = r.next.take_if(|(_, since)| now - *since >= MOVED_AFTER) {
+                let from = std::mem::replace(&mut r.way, way.clone());
+                due.push((name.clone(), from, way));
+            }
+        }
+        due.sort_by(|a, b| a.0.cmp(&b.0));
+        due.retain(|(name, ..)| self.flap(&format!("way:{name}"), now) == Flap::Send);
+        due.into_iter()
+            .map(|(name, from, to)| Notice::TunnelMoved { name, from, to })
+            .collect()
+    }
+
     /// Whether a subject going down may be told, or has been going down too often.
     fn flap(&mut self, subject: &str, now: i64) -> Flap {
         let times = self.announced.entry(subject.to_owned()).or_default();
@@ -597,6 +707,7 @@ mod tests {
             uptime_secs: 10,
             peer: PeerStatus {
                 transport: None,
+                remote: None,
                 connected,
                 sessions: None,
                 sessions_wanted: None,
@@ -637,6 +748,7 @@ mod tests {
                 encryption: String::new(),
                 listen: None,
                 remote: None,
+                fallback_remotes: Vec::new(),
                 forwards: Vec::new(),
                 active: Some(true),
                 status: up.map(status),
@@ -1024,5 +1136,86 @@ mod tests {
         let mut fresh = Alerter::new(0);
         assert!(fresh.step(&at(15_000), 10, R).is_empty());
         assert!(fresh.step(&at(15_000), 100, R).is_empty());
+    }
+
+    /// The dialing side of an `auto` tunnel, on `transport` to `remote`.
+    fn auto(transport: &str, remote: &str, first: &str) -> TunnelView {
+        let mut t = tunnel("t", "exit", Some(true));
+        t.info.transport = "auto".into();
+        t.info.remote = Some(first.into());
+        let peer = &mut t.info.status.as_mut().unwrap().peer;
+        peer.transport = Some(transport.into());
+        peer.remote = Some(remote.into());
+        t
+    }
+
+    #[test]
+    fn an_auto_tunnel_that_moved_and_stayed_is_told_once() {
+        let mut a = settled();
+        let at = |t: TunnelView| [server("b", true, vec![t])];
+        let tcp = || at(auto("tcpmux", "1.1.1.1:1", "1.1.1.1:1"));
+        let kcp = || at(auto("kcp", "2.2.2.2:1", "1.1.1.1:1"));
+        assert!(a.step(&tcp(), 0, R).is_empty(), "the first way is no move");
+        // A short visit is not told, nor the time it is on both.
+        assert!(a.step(&kcp(), 10, R).is_empty());
+        assert!(a.step(&tcp(), 30, R).is_empty());
+        let both = at(auto("kcp+tcpmux", "2.2.2.2:1", "1.1.1.1:1"));
+        assert!(a.step(&both, 40, R).is_empty());
+        assert!(a.step(&kcp(), 50, R).is_empty());
+        let way = |transport: &str, remote: &str| Way {
+            transport: transport.into(),
+            remote: Some(remote.into()),
+        };
+        let (first, second) = (way("tcpmux", "1.1.1.1:1"), way("kcp", "2.2.2.2:1"));
+        assert_eq!(
+            a.step(&kcp(), 80, R),
+            vec![Notice::TunnelMoved {
+                name: "t".into(),
+                from: first.clone(),
+                to: second.clone(),
+            }]
+        );
+        assert!(a.step(&kcp(), 120, R).is_empty());
+        // Back to the first way: told too.
+        a.step(&tcp(), 130, R);
+        assert_eq!(
+            a.step(&tcp(), 160, R),
+            vec![Notice::TunnelMoved {
+                name: "t".into(),
+                from: second,
+                to: first,
+            }]
+        );
+        // An edit gives it another address: no move of its own.
+        let edited = || at(auto("ws", "3.3.3.3:1", "3.3.3.3:1"));
+        assert!(a.step(&edited(), 170, R).is_empty());
+        assert!(a.step(&edited(), 300, R).is_empty());
+        // An agent that starts to say the address has not moved.
+        let mut old = auto("ws", "", "9.9.9.9:1");
+        old.info.status.as_mut().unwrap().peer.remote = None;
+        assert!(a.step(&at(old), 310, R).is_empty());
+        let new = || at(auto("ws", "9.9.9.9:1", "9.9.9.9:1"));
+        assert!(a.step(&new(), 320, R).is_empty());
+        assert!(a.step(&new(), 360, R).is_empty());
+        // Up and down between two ways: told a few times, then left alone.
+        let mut told = 0;
+        for i in 0..20 {
+            let t = if i % 2 == 0 { "kcp" } else { "ws" };
+            for wait in [0, 30] {
+                let v = at(auto(t, "3.3.3.3:1", "3.3.3.3:1"));
+                told += a.step(&v, 400 + i * 60 + wait, R).len();
+            }
+        }
+        assert_eq!(told, FLAP_MAX - 2, "two were told above");
+        // With messages about tunnels off it says nothing, and not late either.
+        let mut quiet = settled();
+        let off = Rules {
+            tunnels: false,
+            ..R
+        };
+        quiet.step(&tcp(), 0, off);
+        quiet.step(&kcp(), 10, off);
+        assert!(quiet.step(&kcp(), 50, off).is_empty());
+        assert!(quiet.step(&kcp(), 90, R).is_empty());
     }
 }

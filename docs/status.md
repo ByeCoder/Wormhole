@@ -119,6 +119,8 @@ Readers must ignore fields they do not know: later versions add fields and raise
 | `last_error` | `{ "secs_ago": 12, "text": "authentication failed" }` for the last failed connect or handshake, or `null`. A refused or unreachable other side shows at once; a token mismatch takes longer: the listening side keeps a failed connection open for a random 5-30 s before it gives up (so probes learn nothing), and the dialing side reports it when its handshake times out (`tuning.handshake_timeout_secs`, 10 s) |
 | `streams`, `streams_max` | with mux: streams open over all live sessions, and how many those sessions take (`mux.max_streams` each; a session that is being replaced takes none). `null` without mux |
 | `full` | new connections and flows that failed because every session was full (entry side) |
+| `transport` | `auto` (*smart*) or `multi` tunnel: the transport in use now (e.g. `tcpmux`, or `kcp+tcpmux+ws` when several are up). `null` otherwise |
+| `remote` | `auto` (*smart*) tunnel with `fallback_remotes`, dialing side (1.3.0): the `host:port` of the other side in use now. `null` otherwise |
 | `by_transport` | an `auto` or `multi` tunnel (1.2.2): one entry per transport it has run over — `transport`, its live `sessions`, `streams_open` now and `streams_total` since the tunnel started, the payload `bytes_sent` and `bytes_received` by this side, and its `rtt_ms`. Left out for the other transports. The panel shows it on the tunnel's page, *By transport* |
 | `dns_resolvers` | `dns` through resolvers, the dialing side (1.2.5): one entry per resolver, the ones in use first (at most 64) — `addr`, `state` (`active`, `testing`, `off`: set aside after losses, `dead`: did not pass its test; the last two are tested again now and then), `rtt_ms`, queries `sent` and `answered`, and the `upload` and `download` bytes it passes. Left out otherwise. The panel shows it on the tunnel's page, *DNS resolvers* |
 
@@ -172,7 +174,7 @@ bot tells when three probes in a row fail ([Telegram](telegram.md)).
 
 ### `wire`: what the network really carried
 
-From 2.7.0-beta.2. `totals` counts the users' bytes; `wire` counts everything this side's
+From 1.0.0. `totals` counts the users' bytes; `wire` counts everything this side's
 sockets put on the network and took from it: the users' bytes on every leg, the tunnel's
 encryption and framing, handshakes and pings, TCP's retransmissions, KCP's resends and FEC
 parity, and the IP, TCP and UDP headers. It is what the panel's

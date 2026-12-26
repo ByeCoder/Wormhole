@@ -249,7 +249,13 @@ function SideFacts({ side, label }: { side: Tunnel["entry"]; label: string }) {
           <>
             <dt>{t("td.target")}</dt>
             <dd className="mono" dir="ltr">
-              {side.tunnel.remote}
+              {[side.tunnel.remote, ...(side.tunnel.fallback_remotes ?? [])].map((addr, i, all) => (
+                <span className="td-path" key={addr}>
+                  {all.length > 1 && <span className="muted">{num(i + 1)}. </span>}
+                  {addr}
+                  {all.length > 1 && s?.peer.connected && s.peer.remote === addr && <span className="tag via">{t("paths.now")}</span>}
+                </span>
+              ))}
             </dd>
           </>
         )}
@@ -909,11 +915,28 @@ export function TunnelsPage({
                 profile: a.profile,
                 listen: acceptor.listen ?? "",
                 dial: dialer.remote ?? "",
+                fallbacks: dialer.fallback_remotes,
                 pool: a.pool,
                 ws_path: a.ws_path,
                 ws_mode: a.ws_mode,
                 ws_host: a.ws_host,
                 tls_sni: dialer.tls_sni,
+                shadowtls_handshake: dialer.shadowtls_handshake,
+                multi: a.multi ?? b.multi,
+                dns: a.dns ?? b.dns,
+                dns_domain: a.dns_domain ?? b.dns_domain,
+                dns_resolvers: dialer.dns_resolvers,
+                dns_duplicate: dialer.dns_duplicate,
+                mux: a.mux ?? b.mux,
+                kcp: a.kcp ?? b.kcp,
+                spoof: a.spoof || b.spoof ? { entry: a.spoof ?? {}, exit: b.spoof ?? {} } : undefined,
+                tls_cert: acceptor.tls_cert,
+                tls_key: acceptor.tls_key,
+                encryption: a.encryption ?? b.encryption,
+                quic_obfs: a.quic_obfs ?? b.quic_obfs,
+                max_conns_per_ip: a.max_conns_per_ip,
+                udp_max_flows: a.udp_max_flows,
+                proxy_protocol: a.proxy_protocol,
                 forwards: a.forwards,
                 rotate: true,
               });
@@ -1042,11 +1065,16 @@ export function TunnelsPage({
             title={t("t.emptyTitle")}
             text={online.length < 2 ? t("tun.needTwo") : t("tun.empty")}
             action={
-              online.length >= 2 && (
+              online.length >= 2 ? (
                 <button className="btn btn-primary btn-sm" type="button" onClick={() => setWizard(true)}>
                   <Icon name="plus" size={18} />
                   {t("tun.new")}
                 </button>
+              ) : (
+                <a className="btn btn-primary btn-sm" href="#/servers">
+                  <Icon name="plus" size={18} />
+                  {t("srv.add")}
+                </a>
               )
             }
           />

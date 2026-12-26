@@ -24,17 +24,22 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ByeCoder/Wormhole/main/scrip
 | **۲** وضعیت و آدرس‌ها | آنچه روی این سرور اجرا می‌شود، آدرس‌های سرور و آدرس پنل |
 | **۳** تا **۸** پنل وب | نصب پنل روی این سرور، ساختن لینک ورود، رمز مدیر، عوض کردن دامنه یا IP و گواهی‌اش (از Let's Encrypt، یا فایل‌های گواهی‌ای که خودتان دارید)، عوض کردن پورت پنل، حذف پنل |
 | **۹** و **۱۰** agent | وصل کردن این سرور به یک پنل با کد پیوستن، یا جدا کردنش |
-| **۱۱** لاگ زنده | دنبال کردن لاگ پنل یا agent |
-| **۱۲** حذف کرم‌چاله | هرچه نصب کرده را متوقف و پاک می‌کند |
+| **۱۱** تنظیم شبکه | BBR، ‏`fq`، بافرهای ۳۲ مگابایتی سوکت و MTU probing را در `/etc/sysctl.d/90-wormhole.conf` اعمال می‌کند، یا خاموشش می‌کند و مقدارهای قبلی را برمی‌گرداند |
+| **۱۲** لاگ زنده | دنبال کردن لاگ پنل یا agent |
+| **۱۳** حذف کرم‌چاله | هرچه نصب کرده را متوقف و پاک می‌کند |
 
 اگر GitHub دانلودهایتان را محدود می‌کند (مثلاً سرورهای زیادی پشت یک آدرس هستند)، پیش از اجرای اسکریپت `GITHUB_TOKEN` را روی یک personal access توکن بگذارید. فقط برای برداشتن همین محدودیت استفاده می‌شود.
 
 راه‌های دیگر نصب:
 
 ```bash
-wormhole-manager install --version v1.0.0        # a specific release
-wormhole-manager install --binary ./wormhole        # a binary you built yourself
+wormhole-manager install --version v1.3.0                       # یک نسخهٔ مشخص
+wormhole-manager install --file ./wormhole-v1.3.0-x86_64-linux.tar.gz   # بدون GitHub (offline.md)
+wormhole-manager install --binary ./wormhole                    # باینری‌ای که خودتان ساخته‌اید
 ```
+
+وقتی سرور اصلاً به GitHub دسترسی ندارد، آرشیو انتشار (`wormhole-v1.3.0-*-linux.tar.gz` همراه با
+`.sha256` و `.sig`) را روی سرور بگذارید و `--file` بدهید؛ راهنمای کامل: [بدون GitHub](offline.md).
 
 ## راه معمول
 
@@ -48,8 +53,8 @@ wormhole-manager install --binary ./wormhole        # a binary you built yoursel
 منو و دستورها یک کار را می‌کنند:
 
 ```bash
-wormhole-manager install [--version vX.Y.Z] [--binary PATH]   # Wormhole (and the panel program)
-wormhole-manager update [--version vX.Y.Z]                    # a new release; what runs is restarted
+wormhole-manager install [--version vX.Y.Z] [--file ARCHIVE] [--binary PATH]   # Wormhole (and the panel program)
+wormhole-manager update [--version vX.Y.Z] [--file ARCHIVE]                    # a new release; what runs is restarted
 wormhole-manager uninstall [--yes]                            # --yes also deletes the configs
 
 wormhole-manager panel install [--port N] [--host H] [--name NAME]   # the panel on this server: address, certificate, a login link; asks what to call this server (default: its host name)
@@ -63,8 +68,9 @@ wormhole-manager panel port [N]                        # the port the panel open
 wormhole-manager panel heal                            # a certificate for this server's new IP address (a timer runs it)
 wormhole-manager panel uninstall [--yes]
 
-wormhole-manager --agent kz1_... [--yes]               # connect this server to a panel (the code is from the panel)
+wormhole-manager --agent kz1_... [--yes] [--file ARCHIVE]  # connect this server to a panel (the code is from the panel)
 wormhole-manager agent status | logs | remove
+wormhole-manager tune [on | off | status]              # Linux sysctl tuning (BBR, 32 MiB socket buffers)
 wormhole-manager status                                # what runs here and this server's addresses
 ```
 
@@ -91,6 +97,16 @@ chmod +x /usr/local/bin/wormhole-manager
 ```
 
 `uninstall` کرم‌چاله را کامل از سرور برمی‌دارد: همهٔ تانل‌ها، agent (سرویس، هویت و لینک‌های شبکهٔ خصوصی‌ای که ساخته)، پنل وب اگر باشد، و خود برنامه‌ها را. اول فهرست چیزهایی را که پاک می‌شود می‌گوید و یک بار می‌پرسد؛ بعد می‌پرسد کانفیگ تانل‌ها و داده‌های پنل (توکن‌ها، سرورها، گواهی) هم پاک شوند یا نه. `--yes` به همه بله می‌گوید. سروری که به پنل وصل بوده تا وقتی آن را در پنل حذف نکنید، آنجا آفلاین دیده می‌شود. `agent remove` فقط agent را برمی‌دارد.
+
+## تنظیم شبکه
+
+روی لینوکس، `install` و `update` فایل `/etc/sysctl.d/90-wormhole.conf` را می‌نویسند و همان لحظه اعمالش می‌کنند (مگر این‌که `WORMHOLE_NO_TUNE=1` گذاشته باشید، یا قبلاً با `wormhole-manager tune off` خاموشش کرده باشید که `/etc/wormhole/no-tune` را می‌گذارد):
+
+- **BBR و `fq`** (`net.core.default_qdisc = fq` و `net.ipv4.tcp_congestion_control = bbr`)، اگر هسته `tcp_bbr` را داشته باشد (یا ماژولش بارگذاری شود).
+- **سقف بافرهای سوکت ۳۲ مگابایت** (`rmem_max`، `wmem_max`، `tcp_rmem`، `tcp_wmem`)، فقط وقتی سقف فعلی سرور کوچک‌تر باشد — مقدار بزرگ‌تری که خودتان گذاشته‌اید هیچ‌وقت کم نمی‌شود.
+- **صف بزرگ‌تر، fast-open و MTU probing** (`netdev_max_backlog`، `somaxconn`، `tcp_fastopen = 3`، `tcp_mtu_probing = 1`، `tcp_slow_start_after_idle = 0`).
+
+پیش از هر تغییری، مقدارهای قبلی یک بار در `/etc/wormhole/sysctl-before.conf` ذخیره می‌شوند. `wormhole-manager tune status` همهٔ کلیدها را نشان می‌دهد؛ `wormhole-manager tune off` فایل `90-wormhole.conf` را برمی‌دارد، مقدارهای قبلی را برمی‌گرداند و یادش می‌ماند در به‌روزرسانی‌های بعدی دوباره دست نزند تا وقتی `wormhole-manager tune on` بزنید. داخل کانتینری که `/proc/sys/net` فقط‌خواندنی است، این بخش بی‌سر‌و‌صدا رد می‌شود.
 
 ## لاگ‌ها
 

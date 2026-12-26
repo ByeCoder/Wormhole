@@ -1,11 +1,12 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { boot } from "./boot/plugin";
 
 // The panel answers under a secret path that is only known at run time, so the built
 // files use relative addresses ("./assets/...") and work under any prefix.
 export default defineConfig({
   base: "./",
-  plugins: [react()],
+  plugins: [react(), boot()],
   build: {
     outDir: "dist",
     emptyOutDir: true,

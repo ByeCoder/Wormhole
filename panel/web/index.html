@@ -6,11 +6,18 @@
     <meta name="robots" content="noindex, nofollow" />
     <title>Wormhole · کرم‌چاله</title>
     <meta name="theme-color" content="#07041a" />
+    <meta name="color-scheme" content="dark" />
     <!-- Relative, like every address of the panel: it answers under a secret path. -->
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="icon" sizes="any" href="./favicon.ico" />
+    <!-- On a phone's home screen: iOS takes the touch icon, the others the manifest's. -->
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="manifest" href="./app.webmanifest" />
+    <meta name="apple-mobile-web-app-title" content="Wormhole" />
+    <!-- boot:head -->
   </head>
   <body>
+    <!-- boot:body -->
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

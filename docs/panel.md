@@ -243,7 +243,7 @@ servers. Good to know:
   daily time that the panel itself slept through is skipped, unless it is back within the hour).
 - *Restart now* tries it at once; the card shows when the next restart is and how the last one
   went. Each restart is in *Events* and the audit log. The timers need the panel to be running;
-  a backup keeps them (since 2.7.0-beta.4).
+  a backup keeps them (since 1.0.0).
 
 ## Make a tunnel
 
@@ -253,17 +253,19 @@ servers. Good to know:
    (which reaches the real services), then a name (small letters, digits, dashes), made from the
    two until you type one.
 2. **Transport:** the direction, *reverse* (the exit dials the entry, so the exit opens no port)
-   or *direct* (the entry dials the exit), the transport (`auto`, `tcp`, `ws`, `wss`, `quic`,
-   `kcp`) and the profile (`balanced`, `ultraspeed`, `gaming`). Under **More options**: the
+   or *direct* (the entry dials the exit), the transport (*smart* (`auto`), `multi`, `tcp`, `ws`, `wss`, `quic`,
+   `kcp`, `paqet`, `spoof`, `icmp`, `dns`, `grpc`, `xhttp`, `shadowtls`) and the profile (`balanced`, `ultraspeed`, `gaming`). Under **More options**: the
    encryption, mux and its settings, and for `quic` a switch, on by default, to **seal every
    packet** (`obfs`, see [Transports](transports.md#obfs)); both servers need Wormhole 1.0.0 or newer
    for it.
 3. **Address:** the port the accepting side listens on and its address as the other side
-   reaches it. For `ws`/`wss`, the path and the Host header are under **More options**. In *direct* mode you can tick **Use a private network
-   (GRE or VXLAN)** and the tunnel runs over private addresses the panel hands out
-   ([networks.md](networks.md)).
-4. **Ports:** what the entry opens: `443, 8080-8090, 2053=53`, with TCP, UDP or both, and the
-   host the exit reaches them at (default `127.0.0.1`). Under **More options**: a limit of
+   reaches it. With *smart* (`auto`, 1.3.0+), you can add up to four addresses in priority order
+   (IPv6, IPv4, and any private network link between the two servers) so the tunnel fails over and
+   comes back by itself ([details](transports.md#more-than-one-address)). For `ws`/`wss`, the path
+   and the Host header are under **More options**.
+4. **Ports:** what the entry opens: `443, 8080-8090, 2053=53`, with TCP, UDP or both (one-click
+   chips fill in common VPNs — OpenVPN, WireGuard / AmneziaWG, L2TP/IPsec, IKEv2, VLESS / Xray; see
+   [VPNs](vpn.md)), and the host the exit reaches them at (default `127.0.0.1`). Under **More options**: a limit of
    connections per user address, UDP clients per port, and PROXY protocol.
 5. **Build:** the review, then the panel does it on both servers, in order, and you watch each
    step: both servers check the settings and that the ports are free (a port that something
@@ -358,7 +360,9 @@ hours. Both servers need this release (`POST /api/bench`, `GET /api/bench?id=`,
   when it was last used, and *Revoke*), the backup, and the appearance.
 
 Persian and English, Night and Dawn, and a low-power mode (also on when your browser asks for
-less motion) are in the top bar and in *Settings*. `Ctrl+K` opens commands.
+less motion) are in the top bar and in *Settings*. `Ctrl+K` opens commands. On a phone, a bottom
+navigation bar with a *More* sheet reaches every page and tool, and **Add to Home Screen** opens the
+panel full-screen like a native app.
 
 ## Security
 
@@ -452,7 +456,7 @@ themselves; that is the price of having no service manager.
 
 ## Updating
 
-When a newer release is out, a notice appears in the top bar (*Wormhole 0.11.0 is out*), and
+When a newer release is out, a notice appears in the top bar (*Wormhole 1.3.0 is out*), and
 *Settings*, *Updates* shows it with the release notes. **The panel never updates by itself**:
 it looks (once a day, or *Check now*), and updating is your button.
 
@@ -491,7 +495,7 @@ for another of the same release. The public key is built into `wormhole-panel` a
 file whose signature does not verify is never run, and is deleted. The checksum alone would only
 prove the download was not damaged: it comes from the same place as the file.
 
-To check a download by hand: `wormhole-panel release-verify wormhole-v0.11.0-x86_64-linux.tar.gz`
+To check a download by hand: `wormhole-panel release-verify wormhole-v1.3.0-x86_64-linux.tar.gz`
 (with its `.sha256` and `.sig` beside it). To pin a key of your own (a fork), set
 `release_key = "HEX"` in `panel.toml` (and in `agent.toml` for agents), and `release_api =
 "https://api.github.com/repos/OWNER/REPO"` to look somewhere else.
@@ -499,8 +503,11 @@ To check a download by hand: `wormhole-panel release-verify wormhole-v0.11.0-x86
 ### If the panel cannot reach GitHub
 
 The panel needs to reach `api.github.com` and GitHub's download addresses to find and fetch a
-release. If it cannot, update by hand on each server with `wormhole-manager update` (the manager
-checks the signature too).
+release automatically. When it cannot, copy the release archive (`wormhole-v1.3.0-*-linux.tar.gz`
+with `.sha256` and `.sig`) to the panel server and run `wormhole-manager update --file ...`: it
+updates the panel and places the verified release into `/var/lib/wormhole-panel/updates/` so the
+panel can still push updates to all its other servers over their existing agent links. Full guide:
+[Without GitHub](offline.md).
 
 ## Removing
 

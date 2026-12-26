@@ -44,6 +44,8 @@ export interface MapHit {
   id: string;
   x: number;
   y: number;
+  /** Chosen with a finger: it stays until another tap, and a second tap opens it. */
+  touch?: boolean;
 }
 
 export interface MapOptions {
@@ -51,6 +53,8 @@ export interface MapOptions {
   palette: () => Palette;
   low: () => boolean;
   rtl: () => boolean;
+  /** Said under a crowded map, where the names show only on what is chosen. */
+  hint?: () => string;
   onHover: (hit: MapHit | null) => void;
   onOpen: (hit: MapHit) => void;
 }
@@ -405,9 +409,11 @@ export function startMap(canvas: HTMLCanvasElement, opts: MapOptions): () => voi
     };
 
     const drawArcs = (back: boolean) => {
+      const crowded = projected.length > 8;
+      const chosen = (t: MapTunnel) => hover !== null && (hover.kind === "tunnel" ? hover.id === t.id : hover.id === t.a || hover.id === t.b);
       for (const { t, pts, reach } of projected) {
         const lit = hover?.kind === "tunnel" && hover.id === t.id;
-        const dim = back ? 0.3 : 1;
+        const dim = (back ? 0.3 : 1) * (crowded && hover && !chosen(t) ? 0.24 : 1);
         const a = pts[0];
         const b = pts[pts.length - 1];
         // the empty channel
@@ -636,10 +642,13 @@ export function startMap(canvas: HTMLCanvasElement, opts: MapOptions): () => voi
         ctx.fillText(s.sub, x, y + 13);
       }
     }
-    // the tunnels' names at the top of their arcs
+    // the tunnels' names at the top of their arcs (on a crowded planet, only what is chosen or broken)
     shownArcs = [];
+    const crowded = projected.length > 8;
+    const chosen = (t: MapTunnel) => hover !== null && (hover.kind === "tunnel" ? hover.id === t.id : hover.id === t.a || hover.id === t.b);
     for (const { t, pts } of projected) {
       shownArcs.push({ id: t.id, pts });
+      if (crowded && !(hover ? chosen(t) : t.st === "down")) continue;
       const p = pts[Math.round(ARC_STEPS / 2)];
       if (p.back) continue;
       ctx.direction = "ltr";
@@ -669,6 +678,17 @@ export function startMap(canvas: HTMLCanvasElement, opts: MapOptions): () => voi
       ctx.fillText(text, p.x + 5, y + 2);
     }
     ctx.direction = rtl ? "rtl" : "ltr";
+    if (crowded && !hover && opts.hint) {
+      ctx.textAlign = "center";
+      ctx.font = uiFont(400, 12);
+      ctx.fillStyle = INK3;
+      ctx.fillText(opts.hint(), W / 2, H - 14);
+    }
+
+    if (hover?.touch && !(hover.kind === "server" ? data.servers : data.tunnels).some((x) => x.id === hover?.id)) {
+      hover = null;
+      opts.onHover(null);
+    }
 
     if (mouse && !drag?.moved) {
       const h = hit(mouse.x, mouse.y);
@@ -705,12 +725,13 @@ export function startMap(canvas: HTMLCanvasElement, opts: MapOptions): () => voi
   };
   const onDown = (e: PointerEvent) => {
     const p = local(e);
+    if (e.pointerType === "touch") mouse = null;
     drag = { x: p.x, y: p.y, moved: false };
     canvas.setPointerCapture?.(e.pointerId);
   };
   const onMove = (e: PointerEvent) => {
     const p = local(e);
-    mouse = p;
+    if (e.pointerType !== "touch") mouse = p;
     if (drag) {
       const dx = p.x - drag.x;
       const dy = p.y - drag.y;
@@ -728,13 +749,24 @@ export function startMap(canvas: HTMLCanvasElement, opts: MapOptions): () => voi
       }
     }
   };
-  const onUp = () => {
+  const onUp = (e: PointerEvent) => {
     const moved = drag?.moved;
     drag = null;
     canvas.style.cursor = hover ? "pointer" : "grab";
-    if (!moved && hover) opts.onOpen(hover);
+    if (moved) return;
+    if (e.pointerType === "touch") {
+      const p = local(e);
+      const h = hit(p.x, p.y);
+      if (!h || h.id !== hover?.id || h.kind !== hover.kind) {
+        hover = h && { ...h, touch: true };
+        opts.onHover(hover);
+        return;
+      }
+    }
+    if (hover) opts.onOpen(hover);
   };
-  const onLeave = () => {
+  const onLeave = (e: PointerEvent) => {
+    if (e.pointerType === "touch") return;
     mouse = null;
     if (hover) opts.onHover(null);
     hover = null;

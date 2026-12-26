@@ -19,6 +19,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
+pub use crate::auto::MAX_FALLBACKS;
 use crate::proto::Duplicate;
 pub use crate::proxy_header::ProxyVersion;
 
@@ -220,6 +221,10 @@ pub struct TunnelConfig {
     pub listen: Option<String>,
     /// Address of the other side (exit in reverse mode, entry in direct mode).
     pub remote: Option<String>,
+    /// Dialing side of an `auto` tunnel: other addresses of the other side (its IPv6 or IPv4
+    /// one, a private network's), tried in this order when `remote` does not get through.
+    #[serde(default)]
+    pub fallback_remotes: Vec<String>,
     /// Shared secret. Both sides must use the same value.
     pub token: String,
     /// Reverse mode only: idle tunnel connections the exit keeps open towards the entry.
@@ -1511,6 +1516,8 @@ impl Config {
             );
         }
 
+        self.validate_fallbacks()?;
+
         match self.role {
             Role::Entry => {
                 if self.forward.is_empty() {
@@ -1803,6 +1810,50 @@ impl Config {
     /// Whether `dns` goes through resolvers (`[tunnel.dns]`).
     pub fn dns_resolver_path(&self) -> bool {
         self.tunnel.dns.is_some()
+    }
+
+    fn validate_fallbacks(&self) -> Result<()> {
+        let others = &self.tunnel.fallback_remotes;
+        if others.is_empty() {
+            return Ok(());
+        }
+        if self.tunnel.transport != TransportKind::Auto {
+            bail!("tunnel.fallback_remotes is only used with transport = \"auto\"");
+        }
+        if self.is_acceptor() {
+            bail!("tunnel.fallback_remotes is only used by the dialing side");
+        }
+        if self.tunnel.mux.spread == Some(true) {
+            bail!("tunnel.fallback_remotes cannot be used with tunnel.mux.spread = true");
+        }
+        if others.len() > crate::auto::MAX_FALLBACKS {
+            bail!(
+                "tunnel.fallback_remotes can have at most {} addresses",
+                crate::auto::MAX_FALLBACKS
+            );
+        }
+        let all: Vec<&str> = self.remotes().collect();
+        for (i, addr) in all.iter().enumerate() {
+            // The transport on the next port needs one after this.
+            let port = addr.rsplit_once(':').and_then(|(host, port)| {
+                (!host.is_empty())
+                    .then(|| port.parse::<u16>().ok())
+                    .flatten()
+            });
+            if !port.is_some_and(|p| (1..u16::MAX).contains(&p)) {
+                bail!("tunnel.fallback_remotes: {addr:?} is not an address with a port");
+            }
+            if all[..i].contains(addr) {
+                bail!("tunnel.fallback_remotes: {addr} is there twice (tunnel.remote counts too)");
+            }
+        }
+        Ok(())
+    }
+
+    /// The other side's addresses on the dialing side, the one to prefer first.
+    pub fn remotes(&self) -> impl Iterator<Item = &str> {
+        let others = self.tunnel.fallback_remotes.iter();
+        self.tunnel.remote.iter().chain(others).map(String::as_str)
     }
 
     fn validate_dns(&self) -> Result<()> {
@@ -3385,5 +3436,43 @@ keepalive_secs = 1
         }
         let stray = "[tunnel.multi]\ntransports = [\"ws\", \"kcp\"]";
         assert!(parse_err(&with_transport("entry", "tcp", stray)).contains("only used with"));
+    }
+
+    #[test]
+    fn fallback_remotes_are_for_the_dialing_side_of_auto() {
+        let with = |transport: &str, role: &str, others: &str| {
+            let addr = if role == "exit" {
+                "remote = \"203.0.113.5:3080\""
+            } else {
+                "listen = \"0.0.0.0:3080\""
+            };
+            let forward = if role == "entry" {
+                "[[forward]]\nlisten = \"0.0.0.0:443\"\ntarget = \"127.0.0.1:443\"\n"
+            } else {
+                ""
+            };
+            Config::parse(&format!(
+                "role = \"{role}\"\nmode = \"reverse\"\n[tunnel]\ntransport = \"{transport}\"\n\
+                 {addr}\ntoken = \"0123456789abcdef0123\"\nfallback_remotes = [{others}]\n{forward}"
+            ))
+        };
+        let c = with("auto", "exit", r#""[2001:db8::5]:3080", "10.77.0.2:3080""#).unwrap();
+        assert_eq!(
+            c.remotes().collect::<Vec<_>>(),
+            ["203.0.113.5:3080", "[2001:db8::5]:3080", "10.77.0.2:3080"]
+        );
+        let err = |t: &str, r: &str, o: &str| with(t, r, o).unwrap_err().to_string();
+        assert!(err("tcpmux", "exit", r#""10.0.0.1:1""#).contains("\"auto\""));
+        assert!(err("auto", "entry", r#""10.0.0.1:1""#).contains("dialing side"));
+        assert!(err("auto", "exit", r#""203.0.113.5:3080""#).contains("twice"));
+        for bad in [
+            r#""10.0.0.1""#,
+            r#"":3080""#,
+            r#""10.0.0.1:65535""#,
+            r#""10.0.0.1:0""#,
+        ] {
+            assert!(err("auto", "exit", bad).contains("with a port"), "{bad}");
+        }
+        assert!(err("auto", "exit", r#""a:1", "b:1", "c:1", "d:1""#).contains("at most 3"));
     }
 }

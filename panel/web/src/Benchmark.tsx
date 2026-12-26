@@ -12,7 +12,7 @@ export interface BenchChoice {
   transport: string;
   mode: "reverse" | "direct";
   network: string | null;
-  path: "public" | "ipv6" | "gre" | "vxlan";
+  path: BenchCandidate["path"];
   host: string | null;
   /** The server name a wss result was measured with. */
   sni: string | null;
