@@ -26,6 +26,15 @@ test("a one-time link signs in, disappears from the address, and works only once
   await other.close();
 });
 
+test("a link pasted in the sign-in page signs in by itself", async ({ page }) => {
+  await page.goto(readStack().base);
+  await expect(page.locator("#login")).toBeVisible({ timeout: 30_000 });
+  const other = page.locator(".login-form .seg button").nth(1);
+  if (await other.count()) await other.click();
+  await page.locator("#pw").fill(newLink());
+  await expect(page.locator("#app .rail")).toBeVisible({ timeout: 30_000 });
+});
+
 test("the panel answers only under its secret path, with the plain nginx page anywhere else", async ({ request }) => {
   const { base } = readStack();
   const origin = new URL(base).origin;
@@ -58,7 +67,7 @@ test("a password signs in, and a wrong one says how many tries are left", async 
 test("signing out ends the session for good", async ({ page }) => {
   await page.goto(newLink());
   await expect(page.locator("#app .rail")).toBeVisible({ timeout: 30_000 });
-  await page.locator(".rail-extra").click();
+  await page.locator(".rail-extra:not(.rail-more)").click();
   await expect(page.locator("#login")).toBeVisible({ timeout: 15_000 });
   await page.reload();
   await expect(page.locator("#login")).toBeVisible({ timeout: 30_000 });

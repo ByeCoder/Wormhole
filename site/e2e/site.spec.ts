@@ -223,7 +223,7 @@ for (const [path, lang, dir, wizard, theme] of [
     await expect(demo.locator(".t-row")).toHaveCount(6);
     await demo.locator(".rail-item").nth(2).click();
     await demo.getByRole("button", { name: wizard }).click();
-    const steps = demo.locator(".wizard .steps li");
+    const steps = demo.locator(".wizard .wz-steps li");
     await expect(steps).toHaveCount(5);
     const picks = demo.locator(".wizard .pick-list");
     await picks.nth(0).getByRole("radio").nth(0).click();
@@ -235,7 +235,7 @@ for (const [path, lang, dir, wizard, theme] of [
     await demo.locator("#wz-ports").fill("5555");
     await next.click();
     await next.click();
-    await expect(demo.locator(".wizard .steps li.done")).toHaveCount(5, { timeout: 20_000 });
+    await expect(demo.locator(".wizard .wz-steps li.done")).toHaveCount(5, { timeout: 20_000 });
     await next.click();
     await expect(demo.locator("table.tunnels tbody tr")).toHaveCount(7);
     expect(errors).toEqual([]);

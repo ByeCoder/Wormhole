@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 # Two Linux hosts on a veth pair exercise the reverse Paqet tunnel and its firewall.
 set -euo pipefail
 

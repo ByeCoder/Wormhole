@@ -432,7 +432,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
         </div>
         <ol>
           {labels.map((label, i) => (
-            <li key={label} className={i < step ? "done" : i === step ? "now" : ""} aria-current={i === step ? "step" : undefined} onClick={() => i < step && !running && !opId && void go(i)}>
+            <li key={label} className={op?.state === "done" || i < step ? "done" : i === step ? "now" : ""} aria-current={i === step ? "step" : undefined} onClick={() => i < step && !running && !opId && void go(i)}>
               <span className="mound" />
               <span className="lbl">{label}</span>
             </li>

@@ -152,7 +152,9 @@ impl RawSocket {
             raw.connect(&SockAddr::from(SocketAddr::from((*peer.ip(), 0))))?;
         }
         attach_port_filter(&raw, local.port(), peer.map(|p| *p.ip()))?;
-        let fd = AsyncFd::new(raw)?;
+        // SAFETY: `raw` owns its descriptor and gives it to the `AsyncFd`, which keeps it open
+        // and unchanged until it is dropped.
+        let fd = unsafe { AsyncFd::register(raw) }?;
         let firewall = match peer {
             Some(peer) => firewall::Rules::dialer(ip, peer),
             None => firewall::Rules::listener(local),

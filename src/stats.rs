@@ -274,8 +274,7 @@ impl Peer {
                 .iter()
                 .filter(|(_, s)| !settled || !s.is_draining())
         };
-        let mut via: Vec<&'static str> =
-            active().filter_map(|(_, s)| s.transport()).collect();
+        let mut via: Vec<&'static str> = active().filter_map(|(_, s)| s.transport()).collect();
         via.sort_unstable();
         via.dedup();
         let mut remotes: Vec<&str> = active()

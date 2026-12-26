@@ -159,9 +159,14 @@ impl SpoofSocket {
             None => firewall::Rules::listener(local),
         };
 
+        // SAFETY: `send` and `recv` own their descriptors and give them to `AsyncFd`, which
+        // keeps them open and unchanged until they are dropped.
+        let send = unsafe { AsyncFd::register(send) }?;
+        let recv = unsafe { AsyncFd::register(recv) }?;
+
         Ok(Self {
-            send: AsyncFd::new(send)?,
-            recv: AsyncFd::new(recv)?,
+            send,
+            recv,
             local,
             addrs,
             src_cursor: AtomicUsize::new(0),
