@@ -2968,3 +2968,216 @@ async fn a_dns_tunnel_crosses_through_resolvers() {
     }
     panic!("no round trip through the resolvers: {last:?}");
 }
+
+/// Relays TCP connections to `upstream`, counting total client->server and server->client
+/// bytes across all connections.
+async fn byte_meter_proxy(
+    upstream: u16,
+) -> (
+    u16,
+    std::sync::Arc<(
+        std::sync::atomic::AtomicU64,
+        std::sync::atomic::AtomicU64,
+    )>,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::Arc;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let meters = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+    let m = meters.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let m = m.clone();
+            tokio::spawn(async move {
+                let Ok(mut server) = TcpStream::connect(("127.0.0.1", upstream)).await else {
+                    return;
+                };
+                if let Ok((up, down)) =
+                    tokio::io::copy_bidirectional(&mut client, &mut server).await
+                {
+                    m.0.fetch_add(up, Relaxed);
+                    m.1.fetch_add(down, Relaxed);
+                }
+            });
+        }
+    });
+    (port, meters)
+}
+
+/// Separate-download mode (`tunnel.separate_download = true`), end to end:
+/// 1. Direct mode where both upload (`remote`) and download (`download_remote`) share one
+///    `xhttp` listener port on the exit side (simulating CDN + direct IP to the same origin),
+///    verifying directional byte counts on each leg.
+/// 2. Direct mode where upload goes over `ws` on one port and download comes back over
+///    `tcpmux` on a separate `download_listen` port.
+/// 3. Reverse mode with separate upload and download legs.
+#[tokio::test]
+async fn separate_download_splits_uplink_and_downlink_across_endpoints() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let target = echo_server().await;
+
+    // Case 1: same-port `xhttp` on exit, dialed via separate upload and download proxies.
+    let exit_port = free_port();
+    let user_port = free_port();
+    let (up_proxy_port, up_bytes) = byte_meter_proxy(exit_port).await;
+    let (down_proxy_port, down_bytes) = byte_meter_proxy(exit_port).await;
+    let exit_cfg = format!(
+        r#"
+        role = "exit"
+        mode = "direct"
+        [tunnel]
+        transport = "xhttp"
+        listen = "127.0.0.1:{exit_port}"
+        separate_download = true
+        token = "{TOKEN}"
+        "#
+    );
+    let entry_cfg = format!(
+        r#"
+        role = "entry"
+        mode = "direct"
+        [[forward]]
+        listen = "127.0.0.1:{user_port}"
+        target = "127.0.0.1:{target}"
+        protocol = "tcp+udp"
+        direct_download = true
+        [tunnel]
+        transport = "xhttp"
+        remote = "127.0.0.1:{up_proxy_port}"
+        separate_download = true
+        download_remote = "127.0.0.1:{down_proxy_port}"
+        token = "{TOKEN}"
+        [tunnel.mux]
+        connections = 1
+        "#
+    );
+    let exit1 = Side::start(&exit_cfg);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let entry1 = Side::start(&entry_cfg);
+    let payload = pattern(128 * 1024);
+    let mut ok1 = false;
+    for _ in 0..30 {
+        if let Ok(Ok(got)) =
+            tokio::time::timeout(Duration::from_secs(5), echo_roundtrip(user_port, &payload)).await
+        {
+            assert_eq!(got, payload);
+            ok1 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok1, "same-port xhttp separate-download tunnel did not pass traffic");
+    // Drop the tunnel sides so `copy_bidirectional` finishes and records byte totals.
+    drop((entry1, exit1));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        up_bytes.0.load(Relaxed) >= payload.len() as u64 && up_bytes.1.load(Relaxed) < 4096,
+        "upload leg should only carry uplink payload: {:?}",
+        up_bytes
+    );
+    assert!(
+        down_bytes.1.load(Relaxed) >= payload.len() as u64 && down_bytes.0.load(Relaxed) < 4096,
+        "download leg should only carry downlink payload: {:?}",
+        down_bytes
+    );
+
+    // Case 2: mixed transports (`ws` upload + `tcpmux` download on `download_listen`).
+    let up_port = free_port();
+    let down_port = free_port();
+    let user_port2 = free_port();
+    let exit_mixed = format!(
+        r#"
+        role = "exit"
+        mode = "direct"
+        [tunnel]
+        transport = "ws"
+        listen = "127.0.0.1:{up_port}"
+        separate_download = true
+        download_listen = "127.0.0.1:{down_port}"
+        download_transport = "tcpmux"
+        token = "{TOKEN}"
+        "#
+    );
+    let entry_mixed = format!(
+        r#"
+        role = "entry"
+        mode = "direct"
+        [[forward]]
+        listen = "127.0.0.1:{user_port2}"
+        target = "127.0.0.1:{target}"
+        protocol = "tcp+udp"
+        [tunnel]
+        transport = "ws"
+        remote = "127.0.0.1:{up_port}"
+        separate_download = true
+        download_remote = "127.0.0.1:{down_port}"
+        download_transport = "tcpmux"
+        token = "{TOKEN}"
+        [tunnel.mux]
+        connections = 2
+        "#
+    );
+    let _exit2 = Side::start(&exit_mixed);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _entry2 = Side::start(&entry_mixed);
+    let mut ok2 = false;
+    for _ in 0..30 {
+        if let Ok(Ok(got)) =
+            tokio::time::timeout(Duration::from_secs(5), echo_roundtrip(user_port2, &payload)).await
+        {
+            assert_eq!(got, payload);
+            ok2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok2, "mixed-transport separate-download tunnel did not pass traffic");
+
+    // Case 3: reverse mode (`exit` dials `entry` with separate upload & download endpoints).
+    let entry_listen = free_port();
+    let user_port3 = free_port();
+    let entry_rev = format!(
+        r#"
+        role = "entry"
+        mode = "reverse"
+        [[forward]]
+        listen = "127.0.0.1:{user_port3}"
+        target = "127.0.0.1:{target}"
+        [tunnel]
+        transport = "tcpmux"
+        listen = "127.0.0.1:{entry_listen}"
+        separate_download = true
+        token = "{TOKEN}"
+        "#
+    );
+    let exit_rev = format!(
+        r#"
+        role = "exit"
+        mode = "reverse"
+        [tunnel]
+        transport = "tcpmux"
+        remote = "127.0.0.1:{entry_listen}"
+        separate_download = true
+        download_remote = "127.0.0.1:{entry_listen}"
+        token = "{TOKEN}"
+        [tunnel.mux]
+        connections = 2
+        "#
+    );
+    let _entry3 = Side::start(&entry_rev);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _exit3 = Side::start(&exit_rev);
+    let mut ok3 = false;
+    for _ in 0..30 {
+        if let Ok(Ok(got)) =
+            tokio::time::timeout(Duration::from_secs(5), echo_roundtrip(user_port3, &payload)).await
+        {
+            assert_eq!(got, payload);
+            ok3 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok3, "reverse separate-download tunnel did not pass traffic");
+}

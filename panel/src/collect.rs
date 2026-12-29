@@ -408,6 +408,11 @@ async fn tunnel(name: &str, path: &Path, services: &dyn Services) -> TunnelInfo 
                 status: None,
                 error: Some(format!("{e:#}")),
                 multi: None,
+                separate_download: false,
+                download_listen: None,
+                download_remote: None,
+                download_transport: None,
+                direct_download: false,
             }
         }
     };
@@ -446,6 +451,14 @@ async fn tunnel(name: &str, path: &Path, services: &dyn Services) -> TunnelInfo 
             .multi
             .as_ref()
             .map(|m| m.transports.iter().map(|k| k.name().to_owned()).collect()),
+        separate_download: config.tunnel.separate_download,
+        download_listen: config.tunnel.download_listen.clone(),
+        download_remote: config.tunnel.download_remote.clone(),
+        download_transport: config
+            .tunnel
+            .download_transport
+            .map(|k| k.name().to_owned()),
+        direct_download: config.forward.iter().any(|f| f.direct_download),
     }
 }
 

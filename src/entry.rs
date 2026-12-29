@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::auto;
 use crate::channel::{self, Channel, Link};
-use crate::config::{Config, Forward, Mode, TransportKind, Tuning};
+use crate::config::{Config, Forward, Mode, Role, TransportKind, Tuning};
 use crate::crypto::{Crypto, ReplayFilter};
 use crate::limit::PerIp;
 use crate::mux::{MuxSession, SessionConfig, Side};
@@ -26,6 +26,7 @@ use crate::relay::{relay, relay_stream, Counters};
 #[cfg(feature = "quic")]
 use crate::session::quic::{accept_sessions, QuicSession};
 use crate::session::{is_full, maintain, ResetReason, Session, SessionPool, Via};
+use crate::split::{self, SplitAcceptor};
 use crate::stats::{ForwardStats, ProbeOutcome, Stats};
 #[cfg(feature = "quic")]
 use crate::transport::quic::{QuicDialer, QuicListener, QuicSettings};
@@ -95,6 +96,37 @@ pub async fn run(config: Config) -> Result<()> {
         Source::Mux(multi_pool(&config, &crypto, &sessions, &stats, &mut tasks).await?)
     } else {
         match config.mode {
+            Mode::Direct if config.tunnel.separate_download => {
+                let up_remote = config.tunnel.remote.as_deref().expect("validated");
+                let down_remote = config.tunnel.download_remote.as_deref().expect("validated");
+                let down_kind = config.download_transport();
+                info!(
+                    upload = up_remote,
+                    download = down_remote,
+                    upload_transport = transport.kind.name(),
+                    download_transport = down_kind.name(),
+                    connections = mux.connections,
+                    "entry: direct mode with separate download, keeping split sessions to exit"
+                );
+                let down_settings =
+                    Settings::for_kind(down_kind, &config.tunnel, config.kcp_for(down_kind));
+                let up_dialer = Arc::new(Dialer::new(&transport, up_remote, &tuning)?);
+                let down_dialer = Arc::new(Dialer::new(&down_settings, down_remote, &tuning)?);
+                let pool = Arc::new(SessionPool::default());
+                keep_split_sessions(
+                    &mut tasks,
+                    up_dialer,
+                    down_dialer,
+                    mux.connections,
+                    &crypto,
+                    &sessions,
+                    &pool,
+                    &stats,
+                    &tuning,
+                    mux.max_lifetime,
+                );
+                Source::Mux(pool)
+            }
             Mode::Direct if mux.enabled => {
                 let remote = config.tunnel.remote.as_deref().expect("validated");
                 info!(
@@ -152,6 +184,50 @@ pub async fn run(config: Config) -> Result<()> {
                     }
                 });
                 Source::Direct(Dialer::new(&transport, remote, &tuning)?)
+            }
+            Mode::Reverse if config.tunnel.separate_download => {
+                let addr = config.tunnel.listen.as_deref().expect("validated");
+                let up_listener = Listener::bind(&transport, addr, &tuning)
+                    .await
+                    .with_context(|| {
+                        format!("failed to listen for tunnel connections on {addr}")
+                    })?;
+                let down_listener = match &config.tunnel.download_listen {
+                    Some(dl) => {
+                        let dk = config.download_transport();
+                        let ds = Settings::for_kind(dk, &config.tunnel, config.kcp_for(dk));
+                        Some(
+                            Listener::bind(&ds, dl, &tuning).await.with_context(|| {
+                                format!("failed to listen for download leg on {dl}")
+                            })?,
+                        )
+                    }
+                    None => None,
+                };
+                info!(
+                    addr = %up_listener.local_addr()?,
+                    download_listen = config.tunnel.download_listen.as_deref().unwrap_or("same"),
+                    "entry: reverse mode with separate download, waiting for the exit side"
+                );
+                let pool = Arc::new(SessionPool::default());
+                let acceptor = Arc::new(SplitAcceptor::new(Role::Entry));
+                let hs = tuning.handshake_timeout;
+                accept_split_into_pool(
+                    &mut tasks,
+                    up_listener,
+                    &acceptor,
+                    &crypto,
+                    hs,
+                    &stats,
+                    &pool,
+                    &sessions,
+                );
+                if let Some(dl) = down_listener {
+                    accept_split_into_pool(
+                        &mut tasks, dl, &acceptor, &crypto, hs, &stats, &pool, &sessions,
+                    );
+                }
+                Source::Mux(pool)
             }
             Mode::Reverse => {
                 let addr = config.tunnel.listen.as_deref().expect("validated");
@@ -459,6 +535,97 @@ fn accept_into_pool(
         crypto.clone(),
         handshake_timeout,
         stats.clone(),
+        on_link,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keep_split_sessions(
+    tasks: &mut JoinSet<Result<()>>,
+    up_dialer: Arc<Dialer>,
+    down_dialer: Arc<Dialer>,
+    n: usize,
+    crypto: &Crypto,
+    sessions: &SessionConfig,
+    pool: &Arc<SessionPool>,
+    stats: &Arc<Stats>,
+    tuning: &Tuning,
+    lifetime: Option<Duration>,
+) {
+    let wait = tuning.dial_timeout + tuning.handshake_timeout;
+    for _ in 0..n {
+        let (up, down, crypto, pool, sessions) = (
+            up_dialer.clone(),
+            down_dialer.clone(),
+            crypto.clone(),
+            pool.clone(),
+            sessions.clone(),
+        );
+        let connect = move || {
+            let (up, down, crypto, sessions) =
+                (up.clone(), down.clone(), crypto.clone(), sessions.clone());
+            async move {
+                let session = split::connect(Role::Entry, &up, &down, &crypto, sessions, wait)
+                    .await?;
+                Ok(Session::Kmux(session))
+            }
+        };
+        let link = stats.peer.clone();
+        tasks.spawn(async move {
+            maintain("the exit side", link, connect, lifetime, None, move |s| {
+                pool.add(s)
+            })
+            .await;
+            Ok(())
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accept_split_into_pool(
+    tasks: &mut JoinSet<Result<()>>,
+    listener: Listener,
+    acceptor: &Arc<SplitAcceptor>,
+    crypto: &Crypto,
+    handshake_timeout: Duration,
+    stats: &Arc<Stats>,
+    pool: &Arc<SessionPool>,
+    sessions: &SessionConfig,
+) {
+    let (acceptor, pool, stats, sessions) = (
+        acceptor.clone(),
+        pool.clone(),
+        stats.clone(),
+        sessions.clone(),
+    );
+    let on_link = move |link: Link, peer: SocketAddr| {
+        let (acceptor, pool, stats, sessions) = (
+            acceptor.clone(),
+            pool.clone(),
+            stats.clone(),
+            sessions.clone(),
+        );
+        tokio::spawn(async move {
+            match acceptor.accept(link, handshake_timeout, &sessions).await {
+                Ok(Some(session)) => {
+                    let session = Arc::new(Session::Kmux(session));
+                    stats.peer.session_up(&session);
+                    pool.add(session);
+                    info!(%peer, "separate-download mux session from the exit side established");
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    stats.peer.failed(&e);
+                    warn!(%peer, error = %e, "separate-download pairing failed");
+                }
+            }
+        });
+    };
+    tasks.spawn(accept_reverse(
+        listener,
+        crypto.clone(),
+        handshake_timeout,
+        stats,
         on_link,
     ));
 }

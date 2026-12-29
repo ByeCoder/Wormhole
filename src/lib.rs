@@ -22,6 +22,7 @@ pub mod multi;
 mod recv_batch;
 mod relay;
 pub mod speedtest;
+mod split;
 pub mod stats;
 mod udp;
 pub mod wire;

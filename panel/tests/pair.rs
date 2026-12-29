@@ -186,6 +186,7 @@ async fn a_pair_is_made_edited_stopped_deleted_and_a_failure_leaves_nothing() {
         rotate: false,
         network: None,
         spoof: None,
+        ..Default::default()
     };
 
     // ---- a check names a taken port ----
@@ -387,6 +388,7 @@ async fn a_tunnel_moves_to_another_server_and_a_move_that_fails_changes_nothing(
         rotate: false,
         network: None,
         spoof: None,
+        ..Default::default()
     };
     let op = pair::create(&hub, request(&a, listen)).unwrap();
     assert_eq!(finished(&hub, &op).await.state, "done");

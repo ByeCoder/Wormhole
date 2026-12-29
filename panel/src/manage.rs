@@ -178,6 +178,18 @@ pub fn render(spec: &Spec, token: &str, cert_files: Option<(&Path, &Path)>) -> R
     if let Some(remote) = &spec.remote {
         tunnel.insert("remote".into(), text(remote));
     }
+    if spec.separate_download {
+        tunnel.insert("separate_download".into(), Value::Boolean(true));
+        if let Some(dl) = &spec.download_listen {
+            tunnel.insert("download_listen".into(), text(dl));
+        }
+        if let Some(dr) = &spec.download_remote {
+            tunnel.insert("download_remote".into(), text(dr));
+        }
+        if let Some(dt) = &spec.download_transport {
+            tunnel.insert("download_transport".into(), text(dt));
+        }
+    }
     if !spec.fallback_remotes.is_empty() {
         let list = spec.fallback_remotes.iter().map(|a| text(a)).collect();
         tunnel.insert("fallback_remotes".into(), Value::Array(list));
@@ -304,6 +316,9 @@ pub fn render(spec: &Spec, token: &str, cert_files: Option<(&Path, &Path)>) -> R
                     t.insert("proxy_protocol".into(), text(v));
                 }
             }
+            if spec.direct_download && matches!(f.protocol.as_str(), "tcp" | "tcp+udp") {
+                t.insert("direct_download".into(), Value::Boolean(true));
+            }
             Value::Table(t)
         })
         .collect();
@@ -341,9 +356,11 @@ fn build(dir: &Path, spec: &Spec, for_check: bool) -> Result<(String, Config)> {
     Ok((text, config))
 }
 
-/// Whether the spec runs `transport`: as its transport, or as one of a `multi` tunnel's.
+/// Whether the spec runs `transport`: as its transport, as `download_transport`, or as one
+/// of a `multi` tunnel's.
 fn runs(spec: &Spec, transport: &str) -> bool {
     spec.transport == transport
+        || (spec.separate_download && spec.download_transport.as_deref() == Some(transport))
         || (spec.transport == "multi" && spec.multi.iter().flatten().any(|m| m == transport))
 }
 
@@ -429,6 +446,9 @@ fn plain_text(spec: &Spec) -> Result<()> {
         &spec.tls_sni,
         &spec.tls_pin,
         &spec.proxy_protocol,
+        &spec.download_listen,
+        &spec.download_remote,
+        &spec.download_transport,
     ];
     let fields = [&spec.role, &spec.mode, &spec.transport]
         .into_iter()
@@ -483,6 +503,24 @@ pub fn wanted_ports(spec: &Spec) -> Vec<(&'static str, u16)> {
                     out.push(("udp", p));
                     if let Some(next) = p.checked_add(1) {
                         out.push(("tcp", next));
+                    }
+                }
+            }
+        }
+        if spec.separate_download {
+            if let Some(p) = spec.download_listen.as_deref().and_then(port) {
+                let dt = spec
+                    .download_transport
+                    .as_deref()
+                    .unwrap_or(&spec.transport);
+                if dt != "icmp" {
+                    let proto = if matches!(dt, "quic" | "kcp" | "dns") {
+                        "udp"
+                    } else {
+                        "tcp"
+                    };
+                    if !out.contains(&(proto, p)) {
+                        out.push((proto, p));
                     }
                 }
             }
@@ -699,6 +737,14 @@ pub fn get(dir: &Path, name: &str) -> Result<Spec> {
             .find(|f| f.protocol.has_tcp())
             .and_then(|f| f.proxy_protocol)
             .map(|v| v.name().to_owned()),
+        separate_download: c.tunnel.separate_download,
+        download_listen: c.tunnel.download_listen.clone(),
+        download_remote: c.tunnel.download_remote.clone(),
+        download_transport: c
+            .tunnel
+            .download_transport
+            .map(|k| k.name().to_owned()),
+        direct_download: c.forward.iter().any(|f| f.direct_download),
         mux: Some(crate::wire::MuxSpec {
             enabled: c.tunnel.mux.enabled,
             connections: c.tunnel.mux.connections.and_then(|v| u32::try_from(v).ok()),

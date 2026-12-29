@@ -22,7 +22,11 @@ Unknown keys are errors, so a typo is caught rather than ignored.
 | `transport` | `auto`, `multi`, `tcp`, `tcpmux`, `ws`, `wss`, `quic`, `kcp`, `paqet`, `spoof`, `icmp`, `dns`, `grpc`, `xhttp`, `shadowtls` | `tcp` | Same on both sides. `auto` is *smart* in the panel. See [Transports](transports.md). |
 | `listen` | `host:port` | | Listening side: entry in reverse mode, exit in direct mode. |
 | `remote` | `host:port` | | Dialing side: the other side's address (or a CDN edge). Resolved on every attempt. |
-| `fallback_remotes` | up to 3 `host:port` | `[]` | Dialing side, `transport = "auto"` only (1.3.0+): more addresses of the other side, tried in order when `remote` does not get through. Not with `mux.spread`. See [Transports](transports.md#more-than-one-address). |
+| `fallback_remotes` | up to 3 `host:port` | `[]` | Dialing side, `transport = "auto"` only (1.3.0+): more addresses of the other side, tried in order when `remote` does not get through. Not with `mux.spread` or `separate_download`. See [Transports](transports.md#more-than-one-address). |
+| `separate_download` | `true`, `false` | `false` | Split each multiplexed session across two paired connections — one for uplink (`entry -> exit`) and one for downlink (`exit -> entry`) — over any single-connection transport except `quic`, `auto` and `multi` (1.4.0+ on both sides). Turns mux on automatically. See [Transports](transports.md#separate-download). |
+| `download_remote` | `host:port` | `remote` | Dialing side, with `separate_download = true`: optional distinct address/port (for example direct server IP instead of CDN edge) dialed for the downlink leg. |
+| `download_listen` | `host:port` | `listen` | Listening side, with `separate_download = true`: optional second listener address/port for the downlink leg. Required when `download_transport` differs from `transport`. |
+| `download_transport` | single transport | `transport` | Optional distinct transport for the downlink leg (for example upload over `xhttp` or `wss`, download over `tcpmux` or `kcp`). Same on both sides; requires `download_listen` on the listening side. |
 | `token` | at least 16 characters | required | Same on both sides. Generate with `wormhole token`. |
 | `encryption` | `auto`, `chacha20-poly1305`, `aes-256-gcm`, `none` | `auto` | `auto` dials with AES-256-GCM on CPUs with AES instructions, else ChaCha20-Poly1305, and accepts either. `none` only authenticates; set it on both sides or neither. `quic` always uses TLS 1.3: leave `auto`. |
 | `pool` | at least 1 | `8` | Reverse mode without mux: idle connections the exit keeps open. |
@@ -112,6 +116,7 @@ One table per rule; as many as needed.
 | `duplicate` | 1-3 | 1 | UDP: send each packet this many times in all, both ways. Copies go only where packets may be lost (`kcp`, `quic`). |
 | `duplicate_gap_ms` | 0-50 | 5 | Time between the copies of a packet. |
 | `proxy_protocol` | `v1`, `v2` | off | TCP rules (`tcp`, `tcp+udp`): the exit starts every connection to the target with a PROXY protocol header carrying the user's address. See below. |
+| `direct_download` | `true`, `false` | `false` | Marks the rule for client direct-from-exit separate download (`3x-ui` / Xray XHTTP `downloadSettings`, 1.4.0+): users upload via the entry (`listen`) and download directly from the exit (`target` port). Enables the ready-to-copy XHTTP share-link & subscription converter on the tunnel's panel page. See [Transports](transports.md#separate-download). |
 
 ### Real user addresses (`proxy_protocol`)
 

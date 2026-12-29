@@ -23,7 +23,11 @@
 | `transport` | `auto`، `multi`، `tcp`، `tcpmux`، `ws`، `wss`، `quic`، `kcp`، `paqet`، `spoof`، `icmp`، `dns`، `grpc`، `xhttp`، `shadowtls` | `tcp` | روی هر دو سمت یکسان. `auto` در پنل *smart* نام دارد. [ترنسپورت‌ها](transports.md) را ببینید. |
 | `listen` | `host:port` | | سمت شنونده: ورودی در حالت reverse، خروجی در حالت direct. |
 | `remote` | `host:port` | | سمت وصل‌شونده: آدرس سمت دیگر (یا یک edge از CDN). در هر تلاش دوباره resolve می‌شود. |
-| `fallback_remotes` | حداکثر ۳ `host:port` | `[]` | سمت وصل‌شونده، فقط برای `transport = "auto"` (از ۱٫۳٫۰): نشانی‌های دیگرِ سمت مقابل که وقتی `remote` رد نشود به ترتیب امتحان می‌شوند. با `mux.spread` ترکیب نمی‌شود. [ترنسپورت‌ها](transports.md#بیش-از-یک-نشانی) را ببینید. |
+| `fallback_remotes` | حداکثر ۳ `host:port` | `[]` | سمت وصل‌شونده، فقط برای `transport = "auto"` (از ۱٫۳٫۰): نشانی‌های دیگرِ سمت مقابل که وقتی `remote` رد نشود به ترتیب امتحان می‌شوند. با `mux.spread` و `separate_download` ترکیب نمی‌شود. [ترنسپورت‌ها](transports.md#بیش-از-یک-نشانی) را ببینید. |
+| `separate_download` | `true`، `false` | `false` | هر نشست mux را روی دو اتصال جفت‌شده جدا می‌کند — یکی برای آپلود (`entry -> exit`) و یکی برای دانلود (`exit -> entry`) — روی هر ترنسپورت تک‌اتصالی به‌جز `quic`، `auto` و `multi` (از ۱٫۴٫۰ روی هر دو سمت). mux را خودکار روشن می‌کند. [ترنسپورت‌ها](transports.md#دانلود-مجزا) را ببینید. |
+| `download_remote` | `host:port` | `remote` | سمت وصل‌شونده با `separate_download = true`: نشانی و پورت اختیاریِ جدا برای مسیر دانلود (مثلاً IP مستقیم سرور به‌جای CDN). |
+| `download_listen` | `host:port` | `listen` | سمت شنونده با `separate_download = true`: نشانی و پورت دوم برای پذیرش اتصال دانلود. وقتی `download_transport` با `transport` فرق دارد الزامی است. |
+| `download_transport` | یک ترنسپورت تکی | `transport` | ترنسپورت اختیاریِ جدا برای مسیر دانلود (مثلاً آپلود روی `xhttp` یا `wss` و دانلود روی `tcpmux` یا `kcp`). روی هر دو سمت یکسان؛ نیازمند `download_listen` روی سمت شنونده است. |
 | `token` | دست‌کم ۱۶ نویسه | الزامی | روی هر دو سمت یکسان. با `wormhole token` بسازید. |
 | `encryption` | `auto`، `chacha20-poly1305`، `aes-256-gcm`، `none` | `auto` | `auto` روی CPUهای دارای دستور AES با AES-256-GCM وصل می‌شود، وگرنه ChaCha20-Poly1305، و هر دو را می‌پذیرد. `none` فقط احراز هویت می‌کند؛ روی هر دو سمت یا هیچ‌کدام بگذارید. `quic` همیشه TLS 1.3 دارد: `auto` بماند. |
 | `pool` | دست‌کم ۱ | `8` | حالت reverse بدون mux: اتصال‌های بی‌کاری که خروجی باز نگه می‌دارد. |
@@ -111,6 +115,7 @@
 | `duplicate` | ۱ تا ۳ | 1 | UDP: هر بسته را به این تعداد بار در مجموع بفرست، در هر دو جهت. کپی‌ها فقط جایی می‌روند که بسته ممکن است گم شود (`kcp`، `quic`). |
 | `duplicate_gap_ms` | ۰ تا ۵۰ | 5 | فاصلهٔ زمانی بین کپی‌های یک بسته. |
 | `proxy_protocol` | `v1`، `v2` | خاموش | قانون‌های TCP (`tcp`، `tcp+udp`): خروجی هر اتصال به مقصد را با یک هدر PROXY protocol شروع می‌کند که آدرس کاربر در آن است. پایین‌تر را ببینید. |
+| `direct_download` | `true`، `false` | `false` | قانون را برای دانلود مجزای مستقیم کاربر از سرور خروجی علامت‌گذاری می‌کند (`downloadSettings` در `3x-ui` و Xray XHTTP، از ۱٫۴٫۰): کاربر آپلود را به ورودی (`listen`) می‌فرستد و دانلود را مستقیم از خروجی (پورت `target`) می‌گیرد، و کارت تبدیل لینک و سابسکریپشن XHTTP در صفحهٔ تانل فعال می‌شود. [ترنسپورت‌ها](transports.md#دانلود-مجزا) را ببینید. |
 
 ### آدرس واقعی کاربرها (`proxy_protocol`)
 

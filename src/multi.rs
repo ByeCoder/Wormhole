@@ -105,6 +105,11 @@ impl Config {
         t.mux.ping_interval_secs.get_or_insert(ping);
         t.transport = kind;
         t.multi = None;
+        t.separate_download = false;
+        t.download_remote = None;
+        t.download_listen = None;
+        t.download_transport = None;
+        t.fallback_remotes.clear();
         if self.is_acceptor() {
             t.listen = Some(addr.to_owned());
         } else {
@@ -175,6 +180,13 @@ impl Config {
         }
         if self.tunnel.mux.spread.is_some() {
             bail!("tunnel.mux.spread is for transport = \"auto\"; multi always spreads over its transports");
+        }
+        if self.tunnel.separate_download
+            || self.tunnel.download_remote.is_some()
+            || self.tunnel.download_listen.is_some()
+            || self.tunnel.download_transport.is_some()
+        {
+            bail!("tunnel.separate_download cannot be used with transport = \"multi\"");
         }
         // A section no member reads is a mistake (a typo, or a transport left out).
         let used = |reads: fn(TransportKind) -> bool| seen.iter().any(|k| reads(*k));

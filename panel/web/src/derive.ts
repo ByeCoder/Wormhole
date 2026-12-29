@@ -47,6 +47,10 @@ export interface Tunnel {
   capacity: { streams: number; max: number } | null;
   /** Connected, and still users cannot get through: every stream taken, the target down, or no way through. */
   blocked: "full" | "target" | "path" | null;
+  /** Server-to-server separate download (`[tunnel] separate_download = true`). */
+  separateDownload: boolean;
+  /** Client direct-from-exit download (`[[forward]] direct_download = true` for 3x-ui / Xray XHTTP). */
+  directDownload: boolean;
 }
 
 /** Failed probes in a row (15 s apart) before the panel shows a tunnel as letting no one through. */
@@ -115,6 +119,8 @@ export function pairTunnels(servers: ServerInfo[]): Tunnel[] {
       probe,
       capacity,
       blocked: state === "up" ? blockedOf(probe, capacity) : null,
+      separateDownload: !!(entry?.tunnel.separate_download || exit?.tunnel.separate_download),
+      directDownload: !!(entry?.tunnel.direct_download || exit?.tunnel.direct_download),
     };
   });
   // The arranged ones first, in their order; the others after them, as the servers list them.

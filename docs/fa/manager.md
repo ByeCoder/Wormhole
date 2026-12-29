@@ -33,12 +33,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ByeCoder/Wormhole/main/scrip
 راه‌های دیگر نصب:
 
 ```bash
-wormhole-manager install --version v1.3.0                       # یک نسخهٔ مشخص
-wormhole-manager install --file ./wormhole-v1.3.0-x86_64-linux.tar.gz   # بدون GitHub (offline.md)
+wormhole-manager install --version v1.4.0                       # یک نسخهٔ مشخص
+wormhole-manager install --file ./wormhole-v1.4.0-x86_64-linux.tar.gz   # بدون GitHub (offline.md)
 wormhole-manager install --binary ./wormhole                    # باینری‌ای که خودتان ساخته‌اید
 ```
 
-وقتی سرور اصلاً به GitHub دسترسی ندارد، آرشیو انتشار (`wormhole-v1.3.0-*-linux.tar.gz` همراه با
+وقتی سرور اصلاً به GitHub دسترسی ندارد، آرشیو انتشار (`wormhole-v1.4.0-*-linux.tar.gz` همراه با
 `.sha256` و `.sig`) را روی سرور بگذارید و `--file` بدهید؛ راهنمای کامل: [بدون GitHub](offline.md).
 
 ## راه معمول

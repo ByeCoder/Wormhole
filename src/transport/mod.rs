@@ -68,7 +68,17 @@ impl Settings {
     /// `kcp`: `[tunnel.kcp]` with the profile's defaults (`Config::kcp`). Paqet reuses
     /// those settings with its own packet key and carrier.
     pub fn new(tunnel: &TunnelConfig, kcp: crate::config::KcpConfig) -> Self {
-        let kcp = match tunnel.transport {
+        Self::for_kind(tunnel.transport, tunnel, kcp)
+    }
+
+    /// Settings for running `kind` (e.g. `tunnel.download_transport`) using `tunnel`'s
+    /// shared transport sub-tables.
+    pub fn for_kind(
+        kind: TransportKind,
+        tunnel: &TunnelConfig,
+        kcp: crate::config::KcpConfig,
+    ) -> Self {
+        let kcp = match kind {
             TransportKind::Paqet => kcp::KcpParams::new_paqet(tunnel, kcp),
             TransportKind::Spoof => kcp::KcpParams::new_spoof(tunnel, kcp),
             TransportKind::Icmp => kcp::KcpParams::new_icmp(tunnel, kcp),
@@ -76,7 +86,7 @@ impl Settings {
             _ => kcp::KcpParams::new(tunnel, kcp),
         };
         Self {
-            kind: tunnel.transport,
+            kind,
             ws: tunnel.ws.clone(),
             tls: tunnel.tls.clone(),
             kcp,

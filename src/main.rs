@@ -231,6 +231,10 @@ fn check_ok(config: &Config) -> serde_json::Value {
         "transport": config.tunnel.transport.name(),
         "listen": config.tunnel.listen,
         "remote": config.tunnel.remote,
+        "separate_download": config.tunnel.separate_download,
+        "download_listen": config.tunnel.download_listen,
+        "download_remote": config.tunnel.download_remote,
+        "download_transport": config.tunnel.download_transport.map(TransportKind::name),
         "mux": config.mux().enabled,
         "forwards": config.forward.iter().map(|f| serde_json::json!({
             "listen": f.listen,
@@ -454,6 +458,20 @@ fn print_summary(config: &Config) {
     }
     if let Some(remote) = &config.tunnel.remote {
         println!("  remote    : {remote}");
+    }
+    if config.tunnel.separate_download {
+        let dt = config.download_transport().name();
+        if let Some(dr) = &config.tunnel.download_remote {
+            println!("  download  : {dr} ({dt})");
+        } else {
+            let dl = config
+                .tunnel
+                .download_listen
+                .as_deref()
+                .or(config.tunnel.listen.as_deref())
+                .unwrap_or("-");
+            println!("  download  : {dl} ({dt})");
+        }
     }
     if config.tunnel.transport == TransportKind::Auto && !config.tunnel.fallback_remotes.is_empty()
     {

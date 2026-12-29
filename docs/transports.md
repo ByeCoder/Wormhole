@@ -410,7 +410,9 @@ listen = "0.0.0.0:8080"       # acceptor: the HTTP port the CDN/proxy forwards t
   run on top, and the bytes travel in HTTP chunks. No new dependency — the HTTP is written
   and parsed directly.
 - **No root, IPv4 or IPv6.** Needs a path that keeps a single HTTP response streaming
-  (full-duplex); a proxy that buffers whole responses will stall it.
+  (full-duplex); responses carry `X-Accel-Buffering: no` so nginx does not buffer them, while a
+  proxy that still buffers whole responses will stall it (or pair `xhttp` with
+  [separate download](#separate-download)).
 
 In the panel: pick *XHTTP* as the transport in the tunnel wizard and editor. Needs 1.2.0 on
 both servers.
@@ -629,6 +631,87 @@ and IPv4. The listening side must be told the peer's real address (`peer_ip`), b
 forged packet hides where it came from. `spoof` always multiplexes and reuses every
 `[tunnel.kcp]` setting for its wire. Needs 1.0.0 on both servers. Source spoofing violates
 most providers' terms of service.
+
+## Separate download
+
+From 1.4.0 Wormhole supports **Use separate download** in two ways — inside the server-to-server
+tunnel itself (`Entry ↔ Exit`, across almost every transport), and directly from the exit server to
+end-user Xray / `3x-ui` clients (`User → Entry → Exit` for upload, `Exit → User` direct for
+download). Both can be ticked independently in the tunnel wizard and editor, or combined.
+
+### 1. Server-to-server separate download (`[tunnel] separate_download = true`)
+
+When a path filters direct uplink traffic (requiring a CDN or HTTP disguise such as `xhttp`, `ws`,
+`wss` or `grpc`) while return or direct downlink traffic passes freely — or when a proxy buffers or
+throttles full-duplex HTTP streams — `separate_download = true` splits every multiplexed session
+into **two paired connections**:
+
+- **Uplink leg (`entry -> exit`):** carries only bytes flowing from entry to exit.
+- **Downlink leg (`exit -> entry`):** carries only bytes flowing from exit to entry.
+
+Each leg runs the full token handshake and AEAD session independently, paired by a 0-RTT 16-byte
+session identifier inside early data, while the idle half of each transport stays alive to answer
+transport control frames (such as WebSocket pings) without sending a TCP/KCP half-close (`FIN`).
+
+- **Works with any single-connection transport:** `tcp`, `tcpmux`, `ws`, `wss`, `kcp`, `paqet`,
+  `spoof`, `icmp`, `dns`, `grpc`, `xhttp` and `shadowtls`, in both `direct` and `reverse` modes.
+  (`quic` multiplexes streams natively over UDP, and `auto` / `multi` manage multi-leg pools of
+  their own, so they do not use `separate_download`.)
+- **Same port or separate download address, port & transport:** leave `download_remote`,
+  `download_listen` and `download_transport` unset to pair both legs on the same listener, or give
+  the downlink leg its own address (for example direct exit IP while `remote` is a CDN domain), its
+  own port, or even a faster transport (`tcpmux` or `kcp` for download while upload uses `xhttp` or
+  `wss`).
+
+```toml
+# entry (direct mode): upload via CDN over xhttp, download direct from exit over tcpmux
+role = "entry"
+mode = "direct"
+
+[tunnel]
+transport = "xhttp"
+remote = "cdn.example.com:80"
+separate_download = true
+download_transport = "tcpmux"
+download_remote = "203.0.113.9:8444"
+token = "same-secret-token-on-both-sides"
+
+# exit (direct mode): listens on 8080 for xhttp upload and 8444 for tcpmux download
+# [tunnel]
+# transport = "xhttp"
+# listen = "0.0.0.0:8080"
+# separate_download = true
+# download_transport = "tcpmux"
+# download_listen = "0.0.0.0:8444"
+```
+
+Needs 1.4.0 on both servers. In the panel: tick **Use separate download** in the **Address** step of
+the tunnel wizard or on a tunnel's edit page.
+
+### 2. Client direct download from exit (`3x-ui` / Xray XHTTP `downloadSettings`)
+
+In Xray-core and `3x-ui`, an **XHTTP (`splithttp`)** inbound can split a user's connection across
+two servers using `extra.downloadSettings`: the client sends small HTTP `POST` uploads to the
+entry server (which Wormhole forwards through *any* Wormhole transport — `kcp`, `quic`, `paqet`,
+`wss`, `xhttp`, `smart`, `multi`, etc. — to the exit's Xray inbound), while the client opens its
+heavy `GET` download stream **directly to the exit server**, saving 80–90% of the entry server's
+bandwidth when the ISP allows incoming/direct connections to the exit on that port.
+
+1. On the exit server (`3x-ui` / Xray), create an **XHTTP** inbound (with **TLS** or **REALITY**;
+   plain HTTP without encryption is rejected by Xray for `downloadSettings`) listening on
+   `0.0.0.0:PORT` and open `PORT` in the exit server's firewall. (Leave `3x-ui`'s own *Use separate
+   download* toggle off if you want to paste normal links into Wormhole's converter, or copy its
+   generated link directly.)
+2. In Wormhole, forward a port on the entry to that exit Xray port (keeping `target` on
+   `127.0.0.1:PORT`) and tick **Use separate download from exit (`3x-ui` / Xray XHTTP)** in the
+   **Ports** step (`direct_download = true` on `[[forward]]`).
+3. Open the tunnel in the panel: the **Direct download (`3x-ui` / Xray XHTTP)** card shows the
+   ready-to-copy upload (`ENTRY_IP:LISTEN_PORT`) and direct download (`EXIT_IP:TARGET_PORT`)
+   endpoints, plus an instant converter for `vless://`, `trojan://` and `ss://` XHTTP share links or
+   base64 subscription blocks that sets the entry address for upload, injects
+   `extra.downloadSettings` pointing at the exit server (preserving your TLS/REALITY parameters,
+   XHTTP path/host/headers and upgrading `mode=stream-one` to `auto`), and gives you the converted
+   links in one click.
 
 ## Modes and transports
 

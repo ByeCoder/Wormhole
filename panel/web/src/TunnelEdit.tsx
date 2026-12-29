@@ -30,6 +30,7 @@ import { PROFILES, addressesOf, hostOf, parsePorts, portOf } from "./Wizard";
 import { Choice, More, noteOf, pairOf } from "./Choice";
 import { benchLabel, isV6 } from "./Benchmark";
 import type { BenchChoice } from "./Benchmark";
+import { DirectDownloadToggle, SeparateDownloadFields, emptySeparate, readSeparate, separateFields, separateProblem } from "./SeparateDownload";
 
 /** What the panel last saw of a side it cannot ask now (its server is offline), as a spec to start from. */
 function specOf(name: string, info: TunnelInfo): Spec {
@@ -43,6 +44,11 @@ function specOf(name: string, info: TunnelInfo): Spec {
     remote: info.remote ?? undefined,
     fallback_remotes: info.fallback_remotes,
     encryption: info.encryption || undefined,
+    separate_download: info.separate_download,
+    download_listen: info.download_listen ?? undefined,
+    download_remote: info.download_remote ?? undefined,
+    download_transport: info.download_transport ?? undefined,
+    direct_download: info.direct_download,
     forwards: info.forwards,
   };
 }
@@ -104,6 +110,8 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
   const [perIp, setPerIp] = useState("");
   const [udpFlows, setUdpFlows] = useState("");
   const [proxy, setProxy] = useState<ProxyChoice>("off");
+  const [separate, setSeparate] = useState(emptySeparate());
+  const [directDl, setDirectDl] = useState(false);
   // The private GRE network the tunnel runs over (its id), or none: found from the address the
   // tunnel listens on once the networks have come in.
   const [netId, setNetId] = useState("");
@@ -188,6 +196,8 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
         setPerIp(String(a.max_conns_per_ip ?? b.max_conns_per_ip ?? ""));
         setUdpFlows(String(a.udp_max_flows ?? b.udp_max_flows ?? ""));
         setProxy(proxyFromSpec(a.proxy_protocol ?? b.proxy_protocol));
+        setSeparate(readSeparate(acc, dia));
+        setDirectDl(!!(a.direct_download || b.direct_download));
         // A tunnel that has no encryption already was confirmed when it was made.
         setEncAck((a.encryption ?? "auto") === "none");
         setTls(real ? { mode: isLetsEncrypt(real.cert) ? "real" : "own", host: dia.tls_sni || hostOf(dia.remote), email: "", ...real } : emptyTls());
@@ -297,6 +307,8 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
     forwards: parsed.forwards,
     multi: multi ? members : undefined,
     ...(has("dns") ? dnsFields(dnsPath) : {}),
+    ...(!netId ? separateFields(separate, transport, listenHost, listenPort) : {}),
+    direct_download: protocol !== "udp" && directDl ? true : undefined,
   });
 
   // What was loaded, to tell whether anything changed.
@@ -355,6 +367,10 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
     if (multi && !membersReady(members)) return t("wz.multi.need2");
     if (has("dns") && dnsProblem(dnsPath)) return t(dnsProblem(dnsPath)!);
     if (has("wss") && !tlsReady(tls)) return t(tls.mode === "own" ? "tls.needOwn" : "tls.needCert");
+    if (!netId) {
+      const sepErr = separateProblem(separate, transport, listenPort);
+      if (sepErr) return t(sepErr);
+    }
     if (!cipherReady(enc, transport, encAck)) return t("enc.needAck");
     if (parsed.bad !== undefined) return parsed.bad ? t("wz.badPorts", { bit: parsed.bad }) : t("wz.ports");
     if (muxSpec.bad) return `${t(`mux.${muxSpec.bad}`)}: ${t("mux.badValue")}`;
@@ -575,6 +591,18 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
             )}
             {transport === "auto" && !!netId && <p className="help">{t("paths.only")}</p>}
             {transport === "auto" && !netId && !!mux.spread && <p className="help">{t("paths.spread")}</p>}
+            {!netId && (
+              <SeparateDownloadFields
+                id="te-sep"
+                value={separate}
+                onChange={setSeparate}
+                transport={transport}
+                listenPort={listenPort}
+                choices={(transport === "paqet" || transport === "icmp") ? ipv4Choices : choices}
+                acceptorName={serverName(acceptor)}
+                onRequireMux={() => setMuxOn(true)}
+              />
+            )}
             {has("wss") && <TlsChoice value={tls} onChange={setTls} server={acceptor} serverName={serverName(acceptor)} onHost={(h) => setDialHost(h)} />}
           </fieldset>
 
@@ -616,6 +644,9 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
                 <label htmlFor="te-target">{t("wz.targetHost")}</label>
                 <input className="text mono" id="te-target" dir="ltr" value={target} onChange={(e) => setTarget(e.target.value.trim())} />
               </div>
+            </div>
+            <div className="wz-narrow">
+              <DirectDownloadToggle value={directDl} onChange={setDirectDl} protocol={protocol} />
             </div>
           </fieldset>
 

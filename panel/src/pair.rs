@@ -117,6 +117,19 @@ pub struct PairRequest {
     /// every other transport.
     #[serde(default)]
     pub spoof: Option<SpoofPair>,
+    /// Server-to-server separate download (`[tunnel] separate_download = true`).
+    #[serde(default)]
+    pub separate_download: bool,
+    #[serde(default)]
+    pub download_dial: Option<String>,
+    #[serde(default)]
+    pub download_listen: Option<String>,
+    #[serde(default)]
+    pub download_transport: Option<String>,
+    /// Client direct-from-exit download (`[[forward]] direct_download = true` for 3x-ui /
+    /// Xray XHTTP `downloadSettings`).
+    #[serde(default)]
+    pub direct_download: bool,
 }
 
 /// A `spoof` tunnel's per-side forged addresses, as the panel collects them. Each side
@@ -167,6 +180,9 @@ impl PairRequest {
     ) -> (Spec, Spec) {
         let kcp = kcp_for(&self.transport, kcp).cloned();
         let reverse = self.mode == "reverse";
+        let dl_dial = self.clean_download_dial();
+        let dl_listen = self.clean_download_listen();
+        let dl_transport = self.clean_download_transport();
         let side = |role: &str, accepts: bool| Spec {
             name: self.name.clone(),
             role: role.to_owned(),
@@ -196,6 +212,11 @@ impl PairRequest {
             proxy_protocol: (role == "entry")
                 .then(|| self.proxy_version().map(str::to_owned))
                 .flatten(),
+            separate_download: self.separate_download,
+            download_listen: accepts.then(|| dl_listen.clone()).flatten(),
+            download_remote: (!accepts).then(|| dl_dial.clone()).flatten(),
+            download_transport: dl_transport.clone(),
+            direct_download: role == "entry" && self.direct_download,
             tls_sni: (!accepts).then(|| self.dial_sni()).flatten(),
             shadowtls_handshake: self.needs_shadowtls().then(|| self.handshake_site()),
             multi: (self.transport == "multi")
@@ -425,7 +446,9 @@ impl PairRequest {
             || self.own_cert()
             || self.spread()
             || self.is_spoof()
-            || !self.paths().is_empty();
+            || !self.paths().is_empty()
+            || self.separate_download
+            || self.direct_download;
         if !anything_new {
             return Ok(());
         }
@@ -535,6 +558,15 @@ impl PairRequest {
         {
             bail!("old_agent_paths:{id}:{version}");
         }
+        if self.separate_download && !release_at_least(version, SEPARATE_DOWNLOAD_SINCE) {
+            bail!("old_agent_separate_download:{id}:{version}");
+        }
+        if id == self.entry
+            && self.direct_download
+            && !release_at_least(version, DIRECT_DOWNLOAD_SINCE)
+        {
+            bail!("old_agent_direct_download:{id}:{version}");
+        }
         Ok(())
     }
 
@@ -549,16 +581,56 @@ impl PairRequest {
         ok.then(|| mode.to_owned())
     }
 
-    /// Whether the tunnel runs `transport`: as its transport, or as one of a `multi`
-    /// tunnel's.
+    /// Whether the tunnel runs `transport`: as its transport, as `download_transport`, or
+    /// as one of a `multi` tunnel's.
     fn runs(&self, transport: &str) -> bool {
         self.transport == transport
+            || (self.separate_download
+                && self.clean_download_transport().as_deref().is_some_and(|dt| {
+                    dt == transport || (transport == "tcpmux" && dt == "tcp")
+                }))
             || (self.transport == "multi"
                 && self
                     .multi
                     .iter()
                     .flatten()
                     .any(|m| m == transport || (transport == "tcpmux" && m == "tcp")))
+    }
+
+    fn clean_download_dial(&self) -> Option<String> {
+        self.separate_download
+            .then(|| {
+                self.download_dial
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten()
+    }
+
+    fn clean_download_listen(&self) -> Option<String> {
+        self.separate_download
+            .then(|| {
+                self.download_listen
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten()
+    }
+
+    fn clean_download_transport(&self) -> Option<String> {
+        self.separate_download
+            .then(|| {
+                self.download_transport
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty() && *t != self.transport)
+                    .map(str::to_owned)
+            })
+            .flatten()
     }
 
     /// Whether `[tunnel.ws]` is written: always for a single transport (the wizard sends it
@@ -708,7 +780,70 @@ impl PairRequest {
         self.validate_spoof()?;
         self.validate_multi()?;
         self.validate_dns()?;
+        self.validate_separate_download()?;
         self.validate_paths()
+    }
+
+    fn validate_separate_download(&self) -> Result<()> {
+        if self.direct_download
+            && !self.forwards.is_empty()
+            && !self
+                .forwards
+                .iter()
+                .any(|f| f.protocol.contains("tcp") || f.protocol.is_empty())
+        {
+            bail!("direct_download_tcp_only");
+        }
+        if !self.separate_download {
+            return Ok(());
+        }
+        if matches!(self.transport.as_str(), "quic" | "auto" | "multi") {
+            bail!("bad_separate_transport");
+        }
+        if self.mux.as_ref().and_then(|m| m.enabled) == Some(false) {
+            bail!("separate_needs_mux");
+        }
+        let has_port = |a: &str| {
+            a.rsplit_once(':')
+                .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0))
+        };
+        let Some(dial) = self.clean_download_dial() else {
+            bail!("bad_download_dial");
+        };
+        if !has_port(&dial) {
+            bail!("bad_download_dial");
+        }
+        let dl = self.clean_download_listen();
+        if let Some(ref addr) = dl {
+            if !has_port(addr) {
+                bail!("bad_download_listen");
+            }
+        }
+        if let Some(dt) = self.clean_download_transport() {
+            let valid = matches!(
+                dt.as_str(),
+                "tcp"
+                    | "tcpmux"
+                    | "ws"
+                    | "wss"
+                    | "kcp"
+                    | "paqet"
+                    | "spoof"
+                    | "icmp"
+                    | "dns"
+                    | "grpc"
+                    | "xhttp"
+                    | "shadowtls"
+            );
+            if !valid {
+                bail!("bad_download_transport");
+            }
+            let norm = |s: &str| if s == "tcp" { "tcpmux" } else { s };
+            if norm(&self.transport) != norm(&dt) && dl.is_none() {
+                bail!("separate_needs_listen");
+            }
+        }
+        Ok(())
     }
 
     /// The other addresses of an `auto` tunnel: each `host:port` once, few enough, and the
@@ -882,6 +1017,9 @@ pub const MULTI_SINCE: &str = "1.2.0";
 pub const DNS_RESOLVERS_SINCE: &str = "1.2.5";
 /// The first release whose `auto` takes more than one address to dial.
 pub const PATHS_SINCE: &str = "1.3.0";
+/// The first release with `separate_download` and `direct_download`.
+pub const SEPARATE_DOWNLOAD_SINCE: &str = "1.4.0";
+pub const DIRECT_DOWNLOAD_SINCE: &str = "1.4.0";
 
 /// A `paqet` tunnel's `[tunnel.kcp]` table, and only its: an empty table is the same as
 /// none, and another transport never gets the table (the core refuses it there).
@@ -2066,6 +2204,11 @@ mod tests {
                     status: None,
                     error: None,
                     multi: None,
+                    separate_download: false,
+                    download_listen: None,
+                    download_remote: None,
+                    download_transport: None,
+                    direct_download: false,
                 },
             )
         };
@@ -2104,6 +2247,7 @@ mod tests {
             rotate: false,
             network: None,
             spoof: None,
+            ..Default::default()
         };
         let now = [side("a", "entry"), side("b", "exit")];
         let (left, moved) = moves(&now, &to("a", "b"));
@@ -2170,6 +2314,7 @@ mod tests {
             rotate: false,
             network: None,
             spoof: None,
+            ..Default::default()
         };
         for ok in ["auto", "aes-256-gcm", "chacha20-poly1305", "none"] {
             assert!(req("tcpmux", Some(ok)).validate().is_ok(), "{ok}");
@@ -2431,6 +2576,7 @@ mod tests {
             rotate: false,
             network: None,
             spoof: None,
+            ..Default::default()
         };
         // Both sides get it over quic, and nobody over another transport.
         let (entry, exit) = req("quic", true).specs(None, None);
@@ -2486,6 +2632,7 @@ mod tests {
             rotate: false,
             network: None,
             spoof: None,
+            ..Default::default()
         };
         let (entry, exit) = req(Some(300), None).specs(None, None);
         assert_eq!(
@@ -2542,6 +2689,7 @@ mod tests {
             rotate: false,
             network: None,
             spoof: None,
+            ..Default::default()
         };
         let (entry, exit) = req(Some(8192)).specs(None, None);
         assert_eq!(
@@ -2634,6 +2782,7 @@ mod tests {
             rotate: false,
             network: None,
             spoof: None,
+            ..Default::default()
         };
         let (entry, exit) = req(Some("v1")).specs(None, None);
         assert_eq!(
@@ -2705,6 +2854,7 @@ mod tests {
             rotate: false,
             network: None,
             spoof: None,
+            ..Default::default()
         };
         assert!(req("auto", None).needs_new_servers());
         let tuned = crate::wire::MuxSpec {
@@ -2776,6 +2926,7 @@ mod tests {
             rotate: false,
             network: None,
             spoof: None,
+            ..Default::default()
         };
         // Reverse: the entry listens, the exit dials.
         let dialer = |r: PairRequest| r.specs(None, None).1;
@@ -3077,5 +3228,49 @@ mod tests {
         assert_eq!(why("0.0.0.0:3080", &v6).as_deref(), listen);
         assert_eq!(why("[::]:3080", &v6), None);
         assert_eq!(why("10.77.0.1:3080", &v4).as_deref(), listen);
+    }
+
+    #[test]
+    fn separate_and_direct_download_build_specs_and_check_versions() {
+        let req = PairRequest {
+            name: "split".into(),
+            entry: "a".into(),
+            exit: "b".into(),
+            mode: "direct".into(),
+            transport: "xhttp".into(),
+            listen: "0.0.0.0:80".into(),
+            dial: "cdn.example.com:80".into(),
+            separate_download: true,
+            download_dial: Some("198.51.100.7:3080".into()),
+            download_listen: Some("0.0.0.0:3080".into()),
+            download_transport: Some("tcpmux".into()),
+            direct_download: true,
+            forwards: vec![ForwardInfo {
+                listen: "0.0.0.0:443".into(),
+                target: "127.0.0.1:443".into(),
+                protocol: "tcp".into(),
+            }],
+            ..Default::default()
+        };
+        req.validate().unwrap();
+        let (entry, exit) = req.specs(Some(&"a".repeat(48)), None);
+        assert!(entry.separate_download && exit.separate_download);
+        assert_eq!(
+            entry.download_remote.as_deref(),
+            Some("198.51.100.7:3080")
+        );
+        assert_eq!(entry.download_listen, None);
+        assert_eq!(exit.download_listen.as_deref(), Some("0.0.0.0:3080"));
+        assert_eq!(exit.download_remote, None);
+        assert_eq!(entry.download_transport.as_deref(), Some("tcpmux"));
+        assert_eq!(exit.download_transport.as_deref(), Some("tcpmux"));
+        assert!(entry.direct_download && !exit.direct_download);
+
+        assert_eq!(
+            req.require_version("b", "1.3.0").unwrap_err().to_string(),
+            "old_agent_separate_download:b:1.3.0"
+        );
+        assert!(req.require_version("a", "1.4.0").is_ok());
+        assert!(req.require_version("b", "1.4.0").is_ok());
     }
 }

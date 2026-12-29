@@ -52,7 +52,10 @@ const portOf = (addr: string) => addr.slice(addr.lastIndexOf(":") + 1);
 function conflicts(r: PairRequest, role: "entry" | "exit") {
   const id = r[role];
   const accepts = (r.mode === "reverse") === (role === "entry");
-  const wanted = [...(accepts ? [r.listen] : []), ...(role === "entry" ? r.forwards.map((f) => f.listen) : [])].map(portOf);
+  const wanted = [
+    ...(accepts ? [r.listen, ...(r.separate_download && r.download_listen ? [r.download_listen] : [])] : []),
+    ...(role === "entry" ? r.forwards.map((f) => f.listen) : []),
+  ].map(portOf);
   const taken = new Map<string, string>([["22", "sshd"]]);
   for (const x of w.tunnels) {
     if (x.req.name === r.name) continue;

@@ -931,6 +931,7 @@ mod tests {
             rotate: false,
             network: Some("n".into()),
             spoof: None,
+            ..Default::default()
         };
         let at = |mode: &str| {
             let r = req(mode);

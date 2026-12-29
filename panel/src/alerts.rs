@@ -754,6 +754,11 @@ mod tests {
                 status: up.map(status),
                 error: None,
                 multi: None,
+                separate_download: false,
+                download_listen: None,
+                download_remote: None,
+                download_transport: None,
+                direct_download: false,
             },
             rate_mbps: None,
         }

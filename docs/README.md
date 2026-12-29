@@ -1,6 +1,6 @@
 # Wormhole documentation
 
-For Wormhole **v1.3.0**; what changed in each version is in the [changelog](../CHANGELOG.md). Start with
+For Wormhole **v1.4.0**; what changed in each version is in the [changelog](../CHANGELOG.md). Start with
 [Getting started](getting-started.md) and come back to the reference pages when you need a specific
 setting. The same pages are a website, with search,
 animated diagrams and a live demo of the panel, in English and Persian:

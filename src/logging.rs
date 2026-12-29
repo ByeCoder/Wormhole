@@ -255,8 +255,14 @@ pub fn banner(style: &Style, config: &Config) -> String {
     if let Some(listen) = &tunnel.listen {
         lines.push(row("listen", style.paint(AQUA, listen)));
     }
+    if let Some(dl) = &tunnel.download_listen {
+        lines.push(row("dl-bind", style.paint(AQUA, dl)));
+    }
     if let Some(remote) = &tunnel.remote {
         lines.push(row("remote", style.paint(AQUA, remote)));
+    }
+    if let Some(dr) = &tunnel.download_remote {
+        lines.push(row("download", style.paint(AQUA, dr)));
     }
     for f in &config.forward {
         lines.push(row(

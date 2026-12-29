@@ -78,6 +78,7 @@ pub async fn server_handshake(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
          Content-Type: application/octet-stream\r\n\
          Transfer-Encoding: chunked\r\n\
          Cache-Control: no-store\r\n\
+         X-Accel-Buffering: no\r\n\
          \r\n";
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;

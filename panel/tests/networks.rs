@@ -243,6 +243,7 @@ async fn links_are_made_on_both_servers_reused_undone_and_protected() {
         rotate: false,
         network,
         spoof: None,
+        ..Default::default()
     };
     let mut made = None;
     let direct = pair::over_network(

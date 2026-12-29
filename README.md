@@ -66,7 +66,13 @@ From there, everything's in the browser:
 2. use the wizard to make a tunnel between any two of them,
 3. done! 🎉
 
-## New in 1.3.0 ✨
+## New in 1.4.0 ✨
+
+- **[Use separate download](docs/transports.md#separate-download) — inside Wormhole tunnels & direct from exit (`3x-ui` / Xray XHTTP):**
+  - **Server-to-server split connections:** tick **Use separate download** on any single-connection transport (`tcp`, `tcpmux`, `ws`, `wss`, `kcp`, `paqet`, `spoof`, `icmp`, `dns`, `grpc`, `xhttp`, `shadowtls`) to carry uplink (`entry -> exit`) and downlink (`exit -> entry`) over two paired connections — on the same port or with a separate download IP, port and transport (e.g. upload via CDN `xhttp`/`wss`, download direct via `tcpmux`/`kcp`).
+  - **Direct download from exit (`3x-ui` / Xray XHTTP):** tick **Use separate download from exit** on forwarded Xray XHTTP ports so users upload through the entry (over *any* Wormhole transport) and download straight from the exit, with a built-in `vless://` / `trojan://` / `ss://` & base64 subscription converter on the tunnel's page that injects `extra.downloadSettings`.
+
+### Added in 1.3.0
 
 - **`smart` (`auto`) multi-address failover & failback:** give a `smart` tunnel up to four ordered addresses of the other server (IPv6, IPv4, private links). It dials in staggered 2 s steps, backs off unstable paths (10 m to 2 h), comes back to your preferred route cleanly without dropping open connections, and notifies you on [Telegram](docs/telegram.md).
 - **Faster paths out of the box:** forwarded ports on `0.0.0.0` automatically serve dual-stack IPv4 + IPv6, Linux UDP forwards and KCP batch packets with `recvmmsg` / `sendmmsg`, and `wormhole-manager` applies reversible BBR + 32 MiB buffer kernel tuning (`wormhole-manager tune`).

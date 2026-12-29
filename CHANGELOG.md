@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.4.0 - 2026-12-29
+
+- **Use separate download — both inside Wormhole tunnels and direct from exit (`3x-ui` / Xray XHTTP).**
+  - **Server-to-server separate download (`[tunnel] separate_download = true`).** Splits every
+    multiplexed tunnel session across two paired connections — one dedicated to uplink
+    (`entry -> exit`) and one to downlink (`exit -> entry`) — using a 0-RTT 16-byte session
+    preface inside early data while keeping idle transport halves alive so CDNs and WebSocket
+    keepalives never drop half-closed connections. Works on every single-connection transport
+    (`tcp`, `tcpmux`, `ws`, `wss`, `kcp`, `paqet`, `spoof`, `icmp`, `dns`, `grpc`, `xhttp` and
+    `shadowtls`) in both `direct` and `reverse` modes, on the same listener or with an optional
+    distinct `download_remote`, `download_listen` and `download_transport` (for example upload via
+    a CDN over `xhttp` or `wss`, and download directly over `tcpmux` or `kcp`). `xhttp` responses
+    now also send `X-Accel-Buffering: no` so nginx reverse proxies stream without buffering.
+  - **Client direct-from-exit separate download (`[[forward]] direct_download = true`).** A second
+    checkbox on tunnels marks forwarded Xray / `3x-ui` XHTTP ports so users send uploads through
+    the entry server (over *any* Wormhole transport) and receive downloads directly from the exit
+    server, cutting entry-server bandwidth by 80–90%. Opening the tunnel in the panel shows a
+    **Direct download (`3x-ui` / Xray XHTTP)** card with ready-to-copy upload and download
+    endpoints plus an instant converter for `vless://`, `trojan://` and `ss://` XHTTP share links
+    and base64 subscription blocks that injects `extra.downloadSettings` (preserving TLS/REALITY
+    parameters and XHTTP session settings, and upgrading `mode=stream-one` to `auto`).
+  - Guide: [Separate download](docs/transports.md#separate-download).
+
 ## 1.3.0 - 2026-12-26
 
 - **`smart` (`auto`) with multiple fallback addresses and automatic failback.** A `smart`

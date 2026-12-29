@@ -261,11 +261,17 @@ servers. Good to know:
 3. **Address:** the port the accepting side listens on and its address as the other side
    reaches it. With *smart* (`auto`, 1.3.0+), you can add up to four addresses in priority order
    (IPv6, IPv4, and any private network link between the two servers) so the tunnel fails over and
-   comes back by itself ([details](transports.md#more-than-one-address)). For `ws`/`wss`, the path
+   comes back by itself ([details](transports.md#more-than-one-address)). On single-connection
+   transports (1.4.0+), you can tick **Use separate download** to split uplink and downlink across
+   two paired connections — with an optional separate download address, port and transport
+   ([details](transports.md#separate-download)). For `ws`/`wss`, the path
    and the Host header are under **More options**.
 4. **Ports:** what the entry opens: `443, 8080-8090, 2053=53`, with TCP, UDP or both (one-click
    chips fill in common VPNs — OpenVPN, WireGuard / AmneziaWG, L2TP/IPsec, IKEv2, VLESS / Xray; see
-   [VPNs](vpn.md)), and the host the exit reaches them at (default `127.0.0.1`). Under **More options**: a limit of
+   [VPNs](vpn.md)), and the host the exit reaches them at (default `127.0.0.1`). Tick **Use separate
+   download from exit (`3x-ui` / Xray XHTTP)** (1.4.0+) when forwarding an Xray XHTTP inbound so
+   the tunnel's page shows ready-to-copy upload/download endpoints and an instant XHTTP share-link
+   & subscription converter ([details](transports.md#separate-download)). Under **More options**: a limit of
    connections per user address, UDP clients per port, and PROXY protocol.
 5. **Build:** the review, then the panel does it on both servers, in order, and you watch each
    step: both servers check the settings and that the ports are free (a port that something
@@ -456,7 +462,7 @@ themselves; that is the price of having no service manager.
 
 ## Updating
 
-When a newer release is out, a notice appears in the top bar (*Wormhole 1.3.0 is out*), and
+When a newer release is out, a notice appears in the top bar (*Wormhole 1.4.0 is out*), and
 *Settings*, *Updates* shows it with the release notes. **The panel never updates by itself**:
 it looks (once a day, or *Check now*), and updating is your button.
 
@@ -495,7 +501,7 @@ for another of the same release. The public key is built into `wormhole-panel` a
 file whose signature does not verify is never run, and is deleted. The checksum alone would only
 prove the download was not damaged: it comes from the same place as the file.
 
-To check a download by hand: `wormhole-panel release-verify wormhole-v1.3.0-x86_64-linux.tar.gz`
+To check a download by hand: `wormhole-panel release-verify wormhole-v1.4.0-x86_64-linux.tar.gz`
 (with its `.sha256` and `.sig` beside it). To pin a key of your own (a fork), set
 `release_key = "HEX"` in `panel.toml` (and in `agent.toml` for agents), and `release_api =
 "https://api.github.com/repos/OWNER/REPO"` to look somewhere else.
@@ -503,7 +509,7 @@ To check a download by hand: `wormhole-panel release-verify wormhole-v1.3.0-x86_
 ### If the panel cannot reach GitHub
 
 The panel needs to reach `api.github.com` and GitHub's download addresses to find and fetch a
-release automatically. When it cannot, copy the release archive (`wormhole-v1.3.0-*-linux.tar.gz`
+release automatically. When it cannot, copy the release archive (`wormhole-v1.4.0-*-linux.tar.gz`
 with `.sha256` and `.sig`) to the panel server and run `wormhole-manager update --file ...`: it
 updates the panel and places the verified release into `/var/lib/wormhole-panel/updates/` so the
 panel can still push updates to all its other servers over their existing agent links. Full guide:

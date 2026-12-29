@@ -29,6 +29,7 @@ import { Paths, pathsOf } from "./Paths";
 import { WsModeChoice, wsModeField } from "./WsMode";
 import type { WsMode } from "./WsMode";
 import { FIRST_TUNNEL_PORT, firstTunnelPort, freeTunnelPort, hostOf, portOf, portsInUse } from "./ports";
+import { DirectDownloadToggle, SeparateDownloadFields, emptySeparate, separateFields, separateProblem } from "./SeparateDownload";
 
 export const PROFILES = ["balanced", "ultraspeed", "gaming"] as const;
 const NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -160,6 +161,8 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   const [perIp, setPerIp] = useState("");
   const [udpFlows, setUdpFlows] = useState("");
   const [proxy, setProxy] = useState<ProxyChoice>("off");
+  const [separate, setSeparate] = useState(emptySeparate());
+  const [directDl, setDirectDl] = useState(false);
   const [pool, setPool] = useState<number | undefined>();
   const [check, setCheck] = useState<{ entry: CheckReply; exit: CheckReply } | null>(null);
   const [checking, setChecking] = useState(false);
@@ -284,6 +287,8 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
     forwards: parsed.forwards,
     multi: multi ? members : undefined,
     ...(has("dns") ? dnsFields(dnsPath) : {}),
+    ...separateFields(separate, transport, listenHost, listenPort),
+    direct_download: protocol !== "udp" && directDl ? true : undefined,
   });
 
   const problem = (s: number): string => {
@@ -300,6 +305,8 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
       if (paqet && isV6(dialHost)) return t("paqet.ip");
       if (isWs && !wsPath.startsWith("/")) return t("wz.wsPath");
       if (has("wss") && !tlsReady(tls)) return t(tls.mode === "own" ? "tls.needOwn" : "tls.needCert");
+      const sepErr = separateProblem(separate, transport, listenPort);
+      if (sepErr) return t(sepErr);
     }
     if (s === 1 && multi && !membersReady(members)) return t("wz.multi.need2");
     if (s === 1 && has("dns") && dnsProblem(dnsPath)) return t(dnsProblem(dnsPath)!);
@@ -636,6 +643,18 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                 )}
                 {transport === "auto" && !!netId && <p className="help">{t("paths.only")}</p>}
                 {transport === "auto" && !netId && !!mux.spread && <p className="help">{t("paths.spread")}</p>}
+                {!netId && (
+                  <SeparateDownloadFields
+                    id="wz-sep"
+                    value={separate}
+                    onChange={setSeparate}
+                    transport={transport}
+                    listenPort={listenPort}
+                    choices={paqet ? ipv4Choices : addrChoices}
+                    acceptorName={serverName(acceptor)}
+                    onRequireMux={() => setMuxOn(true)}
+                  />
+                )}
                 {has("wss") && (
                   <TlsChoice
                     value={tls}
@@ -739,6 +758,9 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     <input className="text mono" id="wz-target" dir="ltr" value={target} onChange={(e) => setTarget(e.target.value.trim())} />
                   </div>
                 </div>
+                <div className="wz-narrow">
+                  <DirectDownloadToggle value={directDl} onChange={setDirectDl} protocol={protocol} />
+                </div>
                 <More title={t("more.title")} note={portsNote} show={step === 3 && !!error && parsed.bad === undefined}>
                   <div className="more-fields wz-narrow">
                     <PerIpLimit id="wz-perip" value={perIp} onChange={setPerIp} />
@@ -772,6 +794,16 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                             <dd className="mono" dir="ltr">
                               {netId ? (greAddr ? `${greAddr}:${listenPort}` : "GRE") : accepts ? `${listenHost}:${listenPort}` : paths.map((h) => hostPort(h, listenPort)).join(" → ")}
                             </dd>
+                            {!netId && separate.on && !["quic", "auto", "multi"].includes(transport) && (
+                              <>
+                                <dt>{t("sep.short")}</dt>
+                                <dd className="mono" dir="ltr">
+                                  {accepts
+                                    ? `${listenHost}:${separate.port || listenPort}`
+                                    : hostPort(separate.host, separate.port || listenPort)}
+                                </dd>
+                              </>
+                            )}
                             {side === "entry" && (
                               <>
                                 <dt>{t("tun.forwards")}</dt>

@@ -97,6 +97,7 @@ import { TunnelEdit } from "./TunnelEdit";
 import { transportLabel } from "./transport";
 import { ResetUsage, UsagePanel, useUsage, volume } from "./Usage";
 import { causeOf } from "./cause";
+import { DirectDownloadCard } from "./SeparateDownload";
 
 const stateKey = { up: "st.up", down: "st.down", off: "st.off" } as const;
 
@@ -245,6 +246,15 @@ function SideFacts({ side, label }: { side: Tunnel["entry"]; label: string }) {
             </dd>
           </>
         )}
+        {side.tunnel.download_listen && (
+          <>
+            <dt>{t("sep.short")}</dt>
+            <dd className="mono" dir="ltr">
+              {side.tunnel.download_listen}
+              {side.tunnel.download_transport ? ` (${side.tunnel.download_transport})` : ""}
+            </dd>
+          </>
+        )}
         {side.tunnel.remote && (
           <>
             <dt>{t("td.target")}</dt>
@@ -256,6 +266,15 @@ function SideFacts({ side, label }: { side: Tunnel["entry"]; label: string }) {
                   {all.length > 1 && s?.peer.connected && s.peer.remote === addr && <span className="tag via">{t("paths.now")}</span>}
                 </span>
               ))}
+            </dd>
+          </>
+        )}
+        {side.tunnel.download_remote && (
+          <>
+            <dt>{t("sep.short")}</dt>
+            <dd className="mono" dir="ltr">
+              {side.tunnel.download_remote}
+              {side.tunnel.download_transport ? ` (${side.tunnel.download_transport})` : ""}
             </dd>
           </>
         )}
@@ -529,6 +548,8 @@ function TunnelPage({
               </span>
               <span className="tag">{tunnel.profile}</span>
               {mode && <span className="tag">{t(`td.mode.${mode}`)}</span>}
+              {tunnel.separateDownload && <span className="tag via">{t("sep.badge")}</span>}
+              {tunnel.directDownload && <span className="tag via">{t("dd.badge")}</span>}
               {tunnel.encryption === "none" && tunnel.transport !== "quic" && <span className="tag risk">{t("enc.none")}</span>}
             </div>
           </div>
@@ -737,12 +758,17 @@ function TunnelPage({
             </div>
           </Card>
         </div>
+        {tunnel.directDownload && tunnel.paired && <DirectDownloadCard tunnel={tunnel} servers={servers} />}
       </div>
 
       <div className="tab-panel" role="tabpanel" id="td-panel-tools" aria-labelledby="td-tab-tools" hidden={tab !== "tools"}>
         <Card title={t("sp.title")} sub={t("sp.sub")}>
           <SpeedTest tunnel={tunnel} />
         </Card>
+
+        {!tunnel.directDownload && tunnel.paired && forwards.some((f) => f.protocol !== "udp") && (
+          <DirectDownloadCard tunnel={tunnel} servers={servers} />
+        )}
 
         {tunnel.paired && tunnel.entry && tunnel.exit && (
           <Card title={t("bench.title")} sub={t("bench.sub")}>

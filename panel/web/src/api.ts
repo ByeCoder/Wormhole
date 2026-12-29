@@ -165,6 +165,11 @@ export interface TunnelInfo {
   rate_mbps: number | null;
   /** A `multi` tunnel's transports, in port order. */
   multi?: string[];
+  separate_download?: boolean;
+  download_listen?: string | null;
+  download_remote?: string | null;
+  download_transport?: string | null;
+  direct_download?: boolean;
   /** The panel's label and place for it (put here by the page from `tunnel_meta`). */
   meta?: TunnelMeta;
 }
@@ -517,6 +522,13 @@ export interface PairRequest {
   rotate?: boolean;
   /** Direct mode: run over this private GRE network (its id). */
   network?: string;
+  /** Server-to-server separate download (`[tunnel] separate_download = true`). */
+  separate_download?: boolean;
+  download_dial?: string;
+  download_listen?: string;
+  download_transport?: string;
+  /** Client direct-from-exit download (`[[forward]] direct_download = true` for 3x-ui XHTTP). */
+  direct_download?: boolean;
 }
 
 /** One side of a tunnel as an agent keeps it (never with its token). */
@@ -559,6 +571,11 @@ export interface Spec {
   max_conns_per_ip?: number;
   udp_max_flows?: number;
   proxy_protocol?: string;
+  separate_download?: boolean;
+  download_listen?: string;
+  download_remote?: string;
+  download_transport?: string;
+  direct_download?: boolean;
   forwards: ForwardSpec[];
 }
 

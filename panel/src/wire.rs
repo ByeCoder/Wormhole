@@ -551,6 +551,21 @@ pub struct Spec {
     /// unknown field there without a word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_protocol: Option<String>,
+    /// Server-to-server separate download (`[tunnel] separate_download = true`), splitting
+    /// upload (`entry -> exit`) and download (`exit -> entry`) across two endpoints. Only an
+    /// agent of 1.4.0 or newer reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub separate_download: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_transport: Option<String>,
+    /// Entry side: `direct_download = true` on TCP forward rules (Xray / 3x-ui XHTTP clients
+    /// upload via entry and download directly from exit).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_download: bool,
     #[serde(default)]
     pub forwards: Vec<ForwardInfo>,
 }
@@ -781,6 +796,16 @@ pub struct TunnelInfo {
     /// A `multi` tunnel's transports, in port order (the tunnel's port, then the next ones).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub separate_download: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_transport: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_download: bool,
 }
 
 #[cfg(test)]

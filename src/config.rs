@@ -221,6 +221,20 @@ pub struct TunnelConfig {
     pub listen: Option<String>,
     /// Address of the other side (exit in reverse mode, entry in direct mode).
     pub remote: Option<String>,
+    /// Split each mux session across two connections: upload (entry -> exit) on `remote` /
+    /// `listen` and download (exit -> entry) on `download_remote` / `download_listen` (or
+    /// the same `listen` port when `download_listen` is omitted).
+    #[serde(default)]
+    pub separate_download: bool,
+    /// Dialing side with `separate_download = true`: address of the other side for the
+    /// download (exit -> entry) leg.
+    pub download_remote: Option<String>,
+    /// Listening side with `separate_download = true`: optional second address to bind for
+    /// the download leg (required when `download_transport` differs from `transport`).
+    pub download_listen: Option<String>,
+    /// Optional transport for the download leg when `separate_download = true`. Defaults
+    /// to `transport`.
+    pub download_transport: Option<TransportKind>,
     /// Dialing side of an `auto` tunnel: other addresses of the other side (its IPv6 or IPv4
     /// one, a private network's), tried in this order when `remote` does not get through.
     #[serde(default)]
@@ -873,6 +887,10 @@ pub struct Forward {
     /// `acceptProxyProtocol`), or every connection through this port breaks. Needs an
     /// exit side of 2.5 or newer. UDP flows never get one.
     pub proxy_protocol: Option<ProxyVersion>,
+    /// Panel / Xray XHTTP marker: clients upload through this entry port and download
+    /// directly from the exit (`exit:target`) via Xray `downloadSettings`.
+    #[serde(default)]
+    pub direct_download: bool,
 }
 
 impl Forward {
@@ -1333,8 +1351,26 @@ impl Config {
 
     pub fn mux(&self) -> MuxSettings {
         let tuning = Tuning::for_profile(self.profile).apply(&self.tuning);
-        MuxSettings::for_profile(self.profile, self.tunnel.transport, &tuning)
-            .apply(&self.tunnel.mux)
+        let mut mux = MuxSettings::for_profile(self.profile, self.tunnel.transport, &tuning)
+            .apply(&self.tunnel.mux);
+        if self.tunnel.separate_download && self.tunnel.mux.enabled.is_none() {
+            mux.enabled = true;
+        }
+        mux
+    }
+
+    /// The transport of the download (`exit -> entry`) leg when `separate_download` is on,
+    /// or `tunnel.transport` otherwise.
+    pub fn download_transport(&self) -> TransportKind {
+        self.tunnel
+            .download_transport
+            .unwrap_or(self.tunnel.transport)
+    }
+
+    fn has_transport(&self, pred: impl Fn(TransportKind) -> bool) -> bool {
+        pred(self.tunnel.transport)
+            || (self.tunnel.separate_download
+                && self.tunnel.download_transport.is_some_and(&pred))
     }
 
     /// Settings that are valid but weaken the tunnel; shown by `wormhole check` and at startup.
@@ -1553,6 +1589,12 @@ impl Config {
                     f.listen
                 );
             }
+            if f.direct_download && !f.protocol.has_tcp() {
+                bail!(
+                    "forward.direct_download: {} must forward TCP (tcp or tcp+udp)",
+                    f.listen
+                );
+            }
             if !DUPLICATE_COPIES.contains(&f.duplicate.unwrap_or(1)) {
                 bail!("forward.duplicate must be between 1 and 3");
             }
@@ -1600,9 +1642,10 @@ impl Config {
         self.validate_tls()?;
         self.validate_quic()?;
         self.validate_kcp()?;
-        if self.tunnel.spoof.is_some() && self.tunnel.transport != TransportKind::Spoof {
+        if self.tunnel.spoof.is_some() && !self.has_transport(|k| k == TransportKind::Spoof) {
             bail!("[tunnel.spoof] is only used with transport = \"spoof\"");
         }
+        self.validate_separate_download()?;
         Ok(())
     }
 
@@ -1676,15 +1719,17 @@ impl Config {
         let Some(k) = &self.tunnel.kcp else {
             return Ok(());
         };
-        if !matches!(
-            self.tunnel.transport,
-            TransportKind::Kcp
-                | TransportKind::Paqet
-                | TransportKind::Auto
-                | TransportKind::Spoof
-                | TransportKind::Icmp
-                | TransportKind::Dns
-        ) {
+        if !self.has_transport(|t| {
+            matches!(
+                t,
+                TransportKind::Kcp
+                    | TransportKind::Paqet
+                    | TransportKind::Auto
+                    | TransportKind::Spoof
+                    | TransportKind::Icmp
+                    | TransportKind::Dns
+            )
+        }) {
             bail!(
                 "[tunnel.kcp] is only used with transport = \"kcp\", \"paqet\", \"spoof\", \
                  \"icmp\", \"dns\" or \"auto\""
@@ -1860,7 +1905,7 @@ impl Config {
         let Some(d) = &self.tunnel.dns else {
             return Ok(());
         };
-        if self.tunnel.transport != TransportKind::Dns {
+        if !self.has_transport(|k| k == TransportKind::Dns) {
             bail!("[tunnel.dns] is only used with transport = \"dns\"");
         }
         let domains = d.domain.parse()?;
@@ -1945,11 +1990,16 @@ impl Config {
     /// on (10 data + 3 parity packets per group) unless the table sets `fec_data` or
     /// `fec_parity`, or an MTU too large for FEC.
     pub fn kcp(&self) -> KcpConfig {
+        self.kcp_for(self.tunnel.transport)
+    }
+
+    /// [`Self::kcp`] for `kind` (used when `download_transport` differs from `transport`).
+    pub fn kcp_for(&self, kind: TransportKind) -> KcpConfig {
         let mut k = self.tunnel.kcp.clone().unwrap_or_default();
         // dns wraps every packet in a DNS message, which must stay small; lower the
         // default mtu to its cap when the user has not chosen one of their own (an explicit
         // mtu over the cap is reported by validation instead).
-        if self.tunnel.transport == TransportKind::Dns && k.mtu == default_kcp_mtu() {
+        if kind == TransportKind::Dns && k.mtu == default_kcp_mtu() {
             k.mtu = if self.dns_resolver_path() {
                 RESOLVER_MTU
             } else {
@@ -2078,10 +2128,10 @@ impl Config {
         let Some(ws) = &self.tunnel.ws else {
             return Ok(());
         };
-        if !self.tunnel.transport.is_websocket() {
+        if !self.has_transport(TransportKind::is_websocket) {
             bail!("[tunnel.ws] is only used with transport = \"ws\" or \"wss\"");
         }
-        if ws.mode == WsMode::Tls && self.tunnel.transport != TransportKind::Wss {
+        if ws.mode == WsMode::Tls && !self.has_transport(|k| k == TransportKind::Wss) {
             bail!("tunnel.ws.mode = \"tls\" is only for transport = \"wss\" (it is TLS with nothing else on top)");
         }
         if ws.mode == WsMode::Tls && ws.early_data {
@@ -2130,7 +2180,7 @@ impl Config {
     fn validate_tls(&self) -> Result<()> {
         let tls = match (
             &self.tunnel.tls,
-            self.tunnel.transport == TransportKind::Wss,
+            self.has_transport(|k| k == TransportKind::Wss),
         ) {
             (Some(_), false) => bail!("[tunnel.tls] is only used with transport = \"wss\""),
             (None, false) => return Ok(()),
@@ -2169,6 +2219,112 @@ impl Config {
         }
         Ok(())
     }
+
+    fn validate_separate_download(&self) -> Result<()> {
+        if !self.tunnel.separate_download {
+            if self.tunnel.download_remote.is_some() {
+                bail!("tunnel.download_remote requires tunnel.separate_download = true");
+            }
+            if self.tunnel.download_listen.is_some() {
+                bail!("tunnel.download_listen requires tunnel.separate_download = true");
+            }
+            if self.tunnel.download_transport.is_some() {
+                bail!("tunnel.download_transport requires tunnel.separate_download = true");
+            }
+            return Ok(());
+        }
+        if matches!(
+            self.tunnel.transport,
+            TransportKind::Quic | TransportKind::Auto | TransportKind::Multi
+        ) {
+            bail!(
+                "tunnel.separate_download cannot be used with transport = \"{}\"",
+                self.tunnel.transport.name()
+            );
+        }
+        if self.tunnel.mux.enabled == Some(false) {
+            bail!("tunnel.separate_download requires mux; tunnel.mux.enabled cannot be false");
+        }
+        if !self.tunnel.fallback_remotes.is_empty() {
+            bail!("tunnel.fallback_remotes cannot be used with tunnel.separate_download = true");
+        }
+        let down_kind = self.download_transport();
+        if matches!(
+            down_kind,
+            TransportKind::Quic | TransportKind::Auto | TransportKind::Multi
+        ) {
+            bail!(
+                "tunnel.download_transport cannot be \"{}\"",
+                down_kind.name()
+            );
+        }
+        let down_addr = if self.is_acceptor() {
+            if self.tunnel.download_remote.is_some() {
+                bail!("tunnel.download_remote is only used by the dialing side");
+            }
+            let same_wire = crate::multi::normalize(self.tunnel.transport)
+                == crate::multi::normalize(down_kind);
+            if let Some(dl) = &self.tunnel.download_listen {
+                let port = crate::multi::port_of(dl)
+                    .map_err(|e| anyhow!("tunnel.download_listen: {e}"))?;
+                if port == 0 {
+                    bail!("tunnel.download_listen: port cannot be 0");
+                }
+                if Some(dl.as_str()) == self.tunnel.listen.as_deref()
+                    && same_socket_family(self.tunnel.transport, down_kind)
+                {
+                    bail!(
+                        "tunnel.download_listen must differ from tunnel.listen (omit \
+                         tunnel.download_listen to accept both legs on tunnel.listen)"
+                    );
+                }
+                dl.as_str()
+            } else {
+                if !same_wire {
+                    bail!(
+                        "tunnel.download_listen is required when tunnel.download_transport \
+                         differs from tunnel.transport"
+                    );
+                }
+                self.tunnel.listen.as_deref().expect("validated")
+            }
+        } else {
+            if self.tunnel.download_listen.is_some() {
+                bail!("tunnel.download_listen is only used by the listening side");
+            }
+            let Some(dr) = &self.tunnel.download_remote else {
+                bail!(
+                    "tunnel.download_remote is required on the dialing side when \
+                     tunnel.separate_download = true"
+                );
+            };
+            let port =
+                crate::multi::port_of(dr).map_err(|e| anyhow!("tunnel.download_remote: {e}"))?;
+            if port == 0 {
+                bail!("tunnel.download_remote: port cannot be 0");
+            }
+            dr.as_str()
+        };
+        if self.tunnel.download_transport.is_some()
+            || self.tunnel.download_listen.is_some()
+            || self.tunnel.download_remote.is_some()
+        {
+            self.member(crate::multi::normalize(down_kind), down_addr)
+                .validate()
+                .with_context(|| {
+                    format!(
+                        "tunnel.download_transport \"{}\" on {down_addr}",
+                        down_kind.name()
+                    )
+                })?;
+        }
+        Ok(())
+    }
+}
+
+fn same_socket_family(a: TransportKind, b: TransportKind) -> bool {
+    let is_udp = |k: TransportKind| matches!(k, TransportKind::Kcp | TransportKind::Dns);
+    is_udp(a) == is_udp(b)
 }
 
 fn is_visible_ascii(s: &str) -> bool {
@@ -3474,5 +3630,79 @@ keepalive_secs = 1
             assert!(err("auto", "exit", bad).contains("with a port"), "{bad}");
         }
         assert!(err("auto", "exit", r#""a:1", "b:1", "c:1", "d:1""#).contains("at most 3"));
+    }
+
+    #[test]
+    fn separate_download_validates_both_sides_and_transports() {
+        let entry = format!(
+            r#"
+            role = "entry"
+            mode = "direct"
+            [tunnel]
+            transport = "xhttp"
+            remote = "203.0.113.10:80"
+            separate_download = true
+            download_remote = "198.51.100.7:3080"
+            download_transport = "tcpmux"
+            token = "{TOKEN}"
+            [[forward]]
+            listen = "0.0.0.0:443"
+            target = "127.0.0.1:443"
+            direct_download = true
+            "#
+        );
+        let c = Config::parse(&entry).unwrap();
+        assert!(c.mux().enabled);
+        assert!(c.forward[0].direct_download);
+        assert_eq!(c.download_transport(), TransportKind::Tcpmux);
+
+        let exit_same_port = format!(
+            r#"
+            role = "exit"
+            mode = "direct"
+            [tunnel]
+            transport = "xhttp"
+            listen = "0.0.0.0:80"
+            separate_download = true
+            token = "{TOKEN}"
+            "#
+        );
+        assert!(Config::parse(&exit_same_port).is_ok());
+
+        let exit_diff_transport_missing_port = format!(
+            r#"
+            role = "exit"
+            mode = "direct"
+            [tunnel]
+            transport = "xhttp"
+            listen = "0.0.0.0:80"
+            separate_download = true
+            download_transport = "tcpmux"
+            token = "{TOKEN}"
+            "#
+        );
+        assert!(Config::parse(&exit_diff_transport_missing_port)
+            .unwrap_err()
+            .to_string()
+            .contains("tunnel.download_listen is required"));
+
+        let missing_flag = format!(
+            r#"
+            role = "entry"
+            mode = "direct"
+            [tunnel]
+            transport = "xhttp"
+            remote = "203.0.113.10:80"
+            download_remote = "198.51.100.7:80"
+            token = "{TOKEN}"
+            [[forward]]
+            listen = "0.0.0.0:443"
+            target = "127.0.0.1:443"
+            "#
+        );
+        assert!(Config::parse(&missing_flag)
+            .unwrap_err()
+            .to_string()
+            .contains("tunnel.separate_download = true"));
     }
 }

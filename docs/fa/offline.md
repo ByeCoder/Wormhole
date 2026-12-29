@@ -25,9 +25,9 @@ uname -m
 روی کامپیوتر خودتان (جایی که GitHub باز می‌شود) به صفحهٔ [Releases](https://github.com/ByeCoder/Wormhole/releases/latest) بروید و از بخش **Assets** این **سه فایل** را بگیرید. مثلاً برای `x86_64` (عدد داخل نام‌ها همان آخرین نسخه است):
 
 ```
-wormhole-v1.3.0-x86_64-linux.tar.gz
-wormhole-v1.3.0-x86_64-linux.tar.gz.sha256
-wormhole-v1.3.0-x86_64-linux.tar.gz.sig
+wormhole-v1.4.0-x86_64-linux.tar.gz
+wormhole-v1.4.0-x86_64-linux.tar.gz.sha256
+wormhole-v1.4.0-x86_64-linux.tar.gz.sig
 ```
 
 دو فایل کوچک (`.sha256` و `.sig`) امضای فایل اصلی‌اند. اسکریپت با آن‌ها مطمئن می‌شود فایل دست‌کاری نشده است، پس **هر سه را بگیرید** و نامشان را عوض نکنید.
@@ -37,7 +37,7 @@ wormhole-v1.3.0-x86_64-linux.tar.gz.sig
 با هر برنامه‌ای که فایل به سرور می‌فرستد (WinSCP، MobaXterm، FileZilla)، هر سه فایل را در `/root` روی سرور بگذارید. یا از ترمینال کامپیوتر خودتان:
 
 ```bash
-scp wormhole-v1.3.0-x86_64-linux.tar.gz* root@SERVER-IP:/root/
+scp wormhole-v1.4.0-x86_64-linux.tar.gz* root@SERVER-IP:/root/
 ```
 
 ## ۴. باز کنید و اجرا کنید
@@ -46,8 +46,8 @@ scp wormhole-v1.3.0-x86_64-linux.tar.gz* root@SERVER-IP:/root/
 
 ```bash
 cd /root
-tar -xzf wormhole-v1.3.0-x86_64-linux.tar.gz
-bash wormhole-v1.3.0-x86_64-linux/scripts/wormhole.sh
+tar -xzf wormhole-v1.4.0-x86_64-linux.tar.gz
+bash wormhole-v1.4.0-x86_64-linux/scripts/wormhole.sh
 ```
 
 منوی همیشگی کرم‌چاله باز می‌شود. اسکریپت فایل کنار خودش را پیدا می‌کند و می‌گوید از روی آن نصب می‌کند (*هیچ چیزی دانلود نمی‌شود*). از اینجا مثل همیشه انتخاب کنید سرور برای چه کاری است.
@@ -57,7 +57,7 @@ bash wormhole-v1.3.0-x86_64-linux/scripts/wormhole.sh
 در منو پنل وب را انتخاب کنید، یا مستقیم بزنید:
 
 ```bash
-bash wormhole-v1.3.0-x86_64-linux/scripts/wormhole.sh panel install
+bash wormhole-v1.4.0-x86_64-linux/scripts/wormhole.sh panel install
 ```
 
 گواهی Let's Encrypt از خود Let's Encrypt گرفته می‌شود، نه از GitHub. اگر به آن هم دسترسی نیست، گواهی خودتان را بدهید ([پنل وب](panel.md)).
@@ -67,7 +67,7 @@ bash wormhole-v1.3.0-x86_64-linux/scripts/wormhole.sh panel install
 در پنل به *سرورها* و بعد *افزودن سرور* بروید. دستوری که نشان می‌دهد GitHub می‌خواهد؛ **فقط کد پیوستن** انتهایش را بردارید و روی سرور بزنید:
 
 ```bash
-bash wormhole-v1.3.0-x86_64-linux/scripts/wormhole.sh --agent JOIN_CODE
+bash wormhole-v1.4.0-x86_64-linux/scripts/wormhole.sh --agent JOIN_CODE
 ```
 
 بهتر است نسخهٔ agent با پنل یکی باشد.
@@ -80,8 +80,8 @@ bash wormhole-v1.3.0-x86_64-linux/scripts/wormhole.sh --agent JOIN_CODE
 
 ```bash
 cd /root
-tar -xzf wormhole-v1.3.0-x86_64-linux.tar.gz
-bash wormhole-v1.3.0-x86_64-linux/scripts/wormhole.sh update
+tar -xzf wormhole-v1.4.0-x86_64-linux.tar.gz
+bash wormhole-v1.4.0-x86_64-linux/scripts/wormhole.sh update
 ```
 
 پنل، هسته و تانل‌های این سرور به نسخهٔ تازه می‌روند.
@@ -93,7 +93,7 @@ bash wormhole-v1.3.0-x86_64-linux/scripts/wormhole.sh update
 این برای سرورهایی است که CPUشان با سرور پنل یکی باشد (مثلاً همه `x86_64`). سروری را که CPU دیگری دارد با فایل خودش به‌روز کنید:
 
 ```bash
-bash wormhole-v1.3.0-aarch64-linux/scripts/wormhole.sh update
+bash wormhole-v1.4.0-aarch64-linux/scripts/wormhole.sh update
 ```
 
 ## اگر جایی به مشکل خورد
@@ -108,7 +108,7 @@ bash wormhole-v1.3.0-aarch64-linux/scripts/wormhole.sh update
 اگر فایل جای دیگری است، مسیرش را خودتان بدهید:
 
 ```bash
-wormhole-manager install --file /path/wormhole-v1.3.0-x86_64-linux.tar.gz
+wormhole-manager install --file /path/wormhole-v1.4.0-x86_64-linux.tar.gz
 ```
 
 `--file` با `install`، `update`، `panel install` و `--agent` کار می‌کند.
