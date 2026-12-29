@@ -839,8 +839,12 @@ impl PairRequest {
             if !valid {
                 bail!("bad_download_transport");
             }
-            let norm = |s: &str| if s == "tcp" { "tcpmux" } else { s };
-            if norm(&self.transport) != norm(&dt) && dl.is_none() {
+            let same_wire = self.transport == dt
+                || matches!(
+                    (self.transport.as_str(), dt.as_str()),
+                    ("tcp" | "tcpmux", "tcp" | "tcpmux")
+                );
+            if !same_wire && dl.is_none() {
                 bail!("separate_needs_listen");
             }
         }
