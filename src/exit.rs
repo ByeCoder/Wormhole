@@ -175,11 +175,9 @@ pub async fn run(config: Config) -> Result<()> {
                     Some(dl) => {
                         let dk = config.download_transport();
                         let ds = Settings::for_kind(dk, &config.tunnel, config.kcp_for(dk));
-                        Some(
-                            Listener::bind(&ds, dl, &tuning).await.with_context(|| {
-                                format!("failed to listen for download leg on {dl}")
-                            })?,
-                        )
+                        Some(Listener::bind(&ds, dl, &tuning).await.with_context(|| {
+                            format!("failed to listen for download leg on {dl}")
+                        })?)
                     }
                     None => None,
                 };
@@ -404,15 +402,9 @@ fn keep_split_sessions(
                     (exit.clone(), up.clone(), down.clone(), sessions.clone());
                 async move {
                     let wait = exit.tuning.dial_timeout + exit.tuning.handshake_timeout;
-                    let session = split::connect(
-                        Role::Exit,
-                        &up,
-                        &down,
-                        &exit.crypto,
-                        sessions,
-                        wait,
-                    )
-                    .await?;
+                    let session =
+                        split::connect(Role::Exit, &up, &down, &exit.crypto, sessions, wait)
+                            .await?;
                     Ok(Session::Kmux(session))
                 }
             }

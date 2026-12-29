@@ -1369,8 +1369,7 @@ impl Config {
 
     fn has_transport(&self, pred: impl Fn(TransportKind) -> bool) -> bool {
         pred(self.tunnel.transport)
-            || (self.tunnel.separate_download
-                && self.tunnel.download_transport.is_some_and(&pred))
+            || (self.tunnel.separate_download && self.tunnel.download_transport.is_some_and(&pred))
     }
 
     /// Settings that are valid but weaken the tunnel; shown by `wormhole check` and at startup.

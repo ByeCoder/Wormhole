@@ -740,10 +740,7 @@ pub fn get(dir: &Path, name: &str) -> Result<Spec> {
         separate_download: c.tunnel.separate_download,
         download_listen: c.tunnel.download_listen.clone(),
         download_remote: c.tunnel.download_remote.clone(),
-        download_transport: c
-            .tunnel
-            .download_transport
-            .map(|k| k.name().to_owned()),
+        download_transport: c.tunnel.download_transport.map(|k| k.name().to_owned()),
         direct_download: c.forward.iter().any(|f| f.direct_download),
         mux: Some(crate::wire::MuxSpec {
             enabled: c.tunnel.mux.enabled,

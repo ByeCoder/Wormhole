@@ -586,9 +586,10 @@ impl PairRequest {
     fn runs(&self, transport: &str) -> bool {
         self.transport == transport
             || (self.separate_download
-                && self.clean_download_transport().as_deref().is_some_and(|dt| {
-                    dt == transport || (transport == "tcpmux" && dt == "tcp")
-                }))
+                && self
+                    .clean_download_transport()
+                    .as_deref()
+                    .is_some_and(|dt| dt == transport || (transport == "tcpmux" && dt == "tcp")))
             || (self.transport == "multi"
                 && self
                     .multi
@@ -3255,10 +3256,7 @@ mod tests {
         req.validate().unwrap();
         let (entry, exit) = req.specs(Some(&"a".repeat(48)), None);
         assert!(entry.separate_download && exit.separate_download);
-        assert_eq!(
-            entry.download_remote.as_deref(),
-            Some("198.51.100.7:3080")
-        );
+        assert_eq!(entry.download_remote.as_deref(), Some("198.51.100.7:3080"));
         assert_eq!(entry.download_listen, None);
         assert_eq!(exit.download_listen.as_deref(), Some("0.0.0.0:3080"));
         assert_eq!(exit.download_remote, None);

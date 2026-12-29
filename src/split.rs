@@ -99,11 +99,7 @@ pub async fn connect(
     Ok(build_session(role, up_link, down_link, sessions))
 }
 
-async fn dial_leg(
-    dialer: &Dialer,
-    crypto: &Crypto,
-    header: &[u8; HEADER_LEN],
-) -> io::Result<Link> {
+async fn dial_leg(dialer: &Dialer, crypto: &Crypto, header: &[u8; HEADER_LEN]) -> io::Result<Link> {
     let mut link = channel::connect(dialer, crypto, header).await?;
     let mut ack = [0u8; 4];
     link.read_exact(&mut ack).await?;
@@ -178,11 +174,7 @@ impl SplitAcceptor {
                 };
             }
             if map.len() >= MAX_PENDING {
-                if let Some(oldest) = map
-                    .iter()
-                    .min_by_key(|(_, w)| w.at)
-                    .map(|(k, _)| *k)
-                {
+                if let Some(oldest) = map.iter().min_by_key(|(_, w)| w.at).map(|(k, _)| *k) {
                     map.remove(&oldest);
                 }
             }
@@ -209,10 +201,7 @@ impl SplitAcceptor {
         })
         .await
         .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "separate-download ack timed out",
-            )
+            io::Error::new(io::ErrorKind::TimedOut, "separate-download ack timed out")
         })??;
 
         let (up_link, down_link) = if leg == LEG_UPLOAD {

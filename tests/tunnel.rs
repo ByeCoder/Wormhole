@@ -2975,10 +2975,7 @@ async fn byte_meter_proxy(
     upstream: u16,
 ) -> (
     u16,
-    std::sync::Arc<(
-        std::sync::atomic::AtomicU64,
-        std::sync::atomic::AtomicU64,
-    )>,
+    std::sync::Arc<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
 ) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::Arc;
@@ -3067,7 +3064,10 @@ async fn separate_download_splits_uplink_and_downlink_across_endpoints() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(ok1, "same-port xhttp separate-download tunnel did not pass traffic");
+    assert!(
+        ok1,
+        "same-port xhttp separate-download tunnel did not pass traffic"
+    );
     // Drop the tunnel sides so `copy_bidirectional` finishes and records byte totals.
     drop((entry1, exit1));
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3132,7 +3132,10 @@ async fn separate_download_splits_uplink_and_downlink_across_endpoints() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(ok2, "mixed-transport separate-download tunnel did not pass traffic");
+    assert!(
+        ok2,
+        "mixed-transport separate-download tunnel did not pass traffic"
+    );
 
     // Case 3: reverse mode (`exit` dials `entry` with separate upload & download endpoints).
     let entry_listen = free_port();

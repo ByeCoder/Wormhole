@@ -196,11 +196,9 @@ pub async fn run(config: Config) -> Result<()> {
                     Some(dl) => {
                         let dk = config.download_transport();
                         let ds = Settings::for_kind(dk, &config.tunnel, config.kcp_for(dk));
-                        Some(
-                            Listener::bind(&ds, dl, &tuning).await.with_context(|| {
-                                format!("failed to listen for download leg on {dl}")
-                            })?,
-                        )
+                        Some(Listener::bind(&ds, dl, &tuning).await.with_context(|| {
+                            format!("failed to listen for download leg on {dl}")
+                        })?)
                     }
                     None => None,
                 };
@@ -565,8 +563,8 @@ fn keep_split_sessions(
             let (up, down, crypto, sessions) =
                 (up.clone(), down.clone(), crypto.clone(), sessions.clone());
             async move {
-                let session = split::connect(Role::Entry, &up, &down, &crypto, sessions, wait)
-                    .await?;
+                let session =
+                    split::connect(Role::Entry, &up, &down, &crypto, sessions, wait).await?;
                 Ok(Session::Kmux(session))
             }
         };
@@ -592,7 +590,7 @@ fn accept_split_into_pool(
     pool: &Arc<SessionPool>,
     sessions: &SessionConfig,
 ) {
-    let (acceptor, pool, stats, sessions) = (
+    let (acceptor, pool, on_stats, sessions) = (
         acceptor.clone(),
         pool.clone(),
         stats.clone(),
@@ -602,7 +600,7 @@ fn accept_split_into_pool(
         let (acceptor, pool, stats, sessions) = (
             acceptor.clone(),
             pool.clone(),
-            stats.clone(),
+            on_stats.clone(),
             sessions.clone(),
         );
         tokio::spawn(async move {
@@ -625,7 +623,7 @@ fn accept_split_into_pool(
         listener,
         crypto.clone(),
         handshake_timeout,
-        stats,
+        stats.clone(),
         on_link,
     ));
 }
