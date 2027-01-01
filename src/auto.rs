@@ -308,7 +308,8 @@ impl Plan {
             let dialer = QuicDialer::new(at, quic.sni.as_deref(), &quic.settings)?;
             return Ok(WayDialer::Quic(Box::new(dialer)));
         }
-        Dialer::new(&self.settings_of(kind), at, &self.tuning).map(WayDialer::Stream)
+        let dialer = Dialer::new(&self.settings_of(kind), at, &self.tuning)?;
+        Ok(WayDialer::Stream(Box::new(dialer)))
     }
 
     /// The session over a connection, either side; `via` for a tunnel that has several ways.
@@ -360,7 +361,7 @@ impl Plan {
 
 /// Dials over one transport to one address.
 pub enum WayDialer {
-    Stream(Dialer),
+    Stream(Box<Dialer>),
     #[cfg(feature = "quic")]
     Quic(Box<QuicDialer>),
 }

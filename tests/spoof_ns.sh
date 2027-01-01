@@ -114,7 +114,7 @@ test "$(wc -l <"$WORK/passed.txt")" -eq 3
 grep -qx "5.6.7.1" "$WORK/passed.txt"
 grep -qx "5.6.7.2" "$WORK/passed.txt"
 grep -qx "5.6.7.3" "$WORK/passed.txt"
-! grep -q "5.6.8" "$WORK/passed.txt"
+if grep -q "5.6.8" "$WORK/passed.txt"; then exit 1; fi
 test "$(rules_left entry_fw)" -eq 0
 test "$(rules_left exit_fw)" -eq 0
 test "$(ip netns exec "$EXIT" cat /proc/sys/net/ipv4/conf/all/rp_filter)" -eq 1

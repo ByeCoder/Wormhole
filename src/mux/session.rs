@@ -393,7 +393,7 @@ impl Shared {
                             let sample = at.elapsed();
                             match (*srtt, *rttvar) {
                                 (Some(old), Some(var)) => {
-                                    let diff = old.abs_diff(sample);
+                                    let diff = old.max(sample) - old.min(sample);
                                     *rttvar = Some((var * 3 + diff) / 4);
                                     *srtt = Some((old * 7 + sample) / 8);
                                 }

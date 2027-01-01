@@ -295,10 +295,10 @@ impl SpoofSocket {
     }
 
     fn source_allowed(&self, src: Ipv4Addr) -> bool {
-        self.addrs
-            .peer_spoof
-            .as_ref()
-            .is_none_or(|pool| pool.contains(src))
+        match &self.addrs.peer_spoof {
+            Some(pool) => pool.contains(src),
+            None => true,
+        }
     }
 
     fn next_source(&self) -> Ipv4Addr {

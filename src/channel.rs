@@ -708,7 +708,7 @@ mod tests {
                 stream_window: 256 * 1024,
                 max_streams: 64,
                 keepalive: Duration::from_secs(2),
-                idle_timeout: Duration::from_secs(4),
+                idle_timeout: Some(Duration::from_secs(4)),
                 coalesce: true,
                 datagram_buffer: 256 * 1024,
                 datagram_queue: 1024,

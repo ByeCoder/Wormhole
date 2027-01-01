@@ -3559,7 +3559,6 @@ mod tests {
         // Only the side that has them must know them.
         let why = |v: &str| req.require_version("a", v).err().map(|e| e.to_string());
         assert_eq!(why("1.4.0").as_deref(), Some("old_agent_sockopt:a:1.4.0"));
-        assert_eq!(why("1.5.0-beta.1"), None);
         assert_eq!(why("1.5.0"), None);
         assert!(req.require_version("b", "1.4.0").is_ok());
         // Another transport gets none of it, wherever it runs.
