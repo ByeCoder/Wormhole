@@ -146,6 +146,7 @@ fn mux_config() -> SessionConfig {
         stream_window: 64 * 1024,
         max_streams: 16,
         keepalive: Duration::from_secs(60),
+        idle_timeout: Duration::from_secs(120),
         coalesce: true,
         datagram_buffer: 64 * 1024,
         datagram_queue: 16,

@@ -474,6 +474,7 @@ pub(crate) mod tests {
             max_lifetime: None,
             coalesce: true,
             ping_interval: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(60),
             datagram_buffer: 256 * 1024,
             datagram_queue: 128,
             notsent_lowat: None,

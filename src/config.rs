@@ -1371,8 +1371,7 @@ impl MuxSettings {
         };
         // A stalled transport is noticed by unanswered pings: `auto`, `multi`, and tunnels
         // with fallback addresses ping fast so they steer or fail over in seconds.
-        let fast_ping =
-            matches!(transport, TransportKind::Auto | TransportKind::Multi) || ways;
+        let fast_ping = matches!(transport, TransportKind::Auto | TransportKind::Multi) || ways;
         let ping_interval = if fast_ping {
             Duration::from_secs(crate::auto::PING_SECS)
         } else {
@@ -4189,7 +4188,13 @@ keepalive_secs = 1
         );
         let exit = Config::parse(&exit_ok).unwrap();
         assert_eq!(
-            exit.tunnel.spoof.as_ref().unwrap().source_pool().unwrap().len(),
+            exit.tunnel
+                .spoof
+                .as_ref()
+                .unwrap()
+                .source_pool()
+                .unwrap()
+                .len(),
             4
         );
 

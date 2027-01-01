@@ -32,10 +32,12 @@ impl IpPool {
     /// comma-separated tokens: single IPv4 `1.2.3.4`, range `1.2.3.1-1.2.3.254`, CIDR
     /// `1.2.3.0/24`, or a `spoof-scan` / `spoof-tunnel tester` result line
     /// `1.2.3.4 10/10 0.0%`).
-    pub fn parse_entries<'a>(entries: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+    pub fn parse_entries<S: AsRef<str>>(
+        entries: impl IntoIterator<Item = S>,
+    ) -> Result<Self, String> {
         let mut raw: Vec<(u32, u32)> = Vec::new();
         for text in entries {
-            for (line_idx, raw_line) in text.lines().enumerate() {
+            for (line_idx, raw_line) in text.as_ref().lines().enumerate() {
                 let without_comment = raw_line.split('#').next().unwrap_or("").trim();
                 if without_comment.is_empty() {
                     continue;
@@ -46,8 +48,8 @@ impl IpPool {
                         continue;
                     }
                     let token = extract_ip_token(item);
-                    let (start, end) = parse_token(token)
-                        .map_err(|e| format!("line {}: {e}", line_idx + 1))?;
+                    let (start, end) =
+                        parse_token(token).map_err(|e| format!("line {}: {e}", line_idx + 1))?;
                     validate_unicast_range(start, end)
                         .map_err(|e| format!("line {}: {e}", line_idx + 1))?;
                     raw.push((start, end));

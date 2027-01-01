@@ -514,15 +514,7 @@ async fn multi_pool(
                     "entry: multi, keeping sessions to the exit side"
                 );
                 let dial = Arc::new(Dial::fixed(plan, kind, &addr)?);
-                keep_sessions(
-                    tasks,
-                    dial,
-                    each,
-                    &pool,
-                    stats,
-                    &tuning,
-                    mux.max_lifetime,
-                );
+                keep_sessions(tasks, dial, each, &pool, stats, &tuning, mux.max_lifetime);
             }
             Mode::Reverse => {
                 let door = plan.listen_member(&addr).await?;

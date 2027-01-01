@@ -117,7 +117,11 @@ impl Session {
             Self::Kmux(s) => s.usage(),
             Self::Quic(s) => s.usage(),
         }?;
-        Some(u.sent.load(Relaxed).saturating_add(u.received.load(Relaxed)))
+        Some(
+            u.sent
+                .load(Relaxed)
+                .saturating_add(u.received.load(Relaxed)),
+        )
     }
 
     /// Opens a stream whose first bytes are `syn` (the open request). Data can be sent

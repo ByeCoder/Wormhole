@@ -453,15 +453,7 @@ impl PairRequest {
         };
         let over_tcp = matches!(
             self.transport.as_str(),
-            "tcp"
-                | "tcpmux"
-                | "ws"
-                | "wss"
-                | "grpc"
-                | "xhttp"
-                | "shadowtls"
-                | "auto"
-                | "multi"
+            "tcp" | "tcpmux" | "ws" | "wss" | "grpc" | "xhttp" | "shadowtls" | "auto" | "multi"
         );
         side.as_ref().filter(|s| over_tcp && !s.is_empty())
     }
@@ -629,12 +621,13 @@ impl PairRequest {
         }
         // Only the dialing side knows of the other addresses.
         if id == self.acceptor_first()[1] && !self.paths().is_empty() {
-            if self.transport == "auto" {
-                if !release_at_least(version, PATHS_SINCE) {
-                    bail!("old_agent_paths:{id}:{version}");
-                }
-            } else if !release_at_least(version, ANY_PATHS_SINCE) {
-                bail!("old_agent_backup:{id}:{version}");
+            let (since, code) = if self.transport == "auto" {
+                (PATHS_SINCE, "old_agent_paths")
+            } else {
+                (ANY_PATHS_SINCE, "old_agent_backup")
+            };
+            if !release_at_least(version, since) {
+                bail!("{code}:{id}:{version}");
             }
         }
         // An older agent refuses a spec with socket options; each side reads only its own.

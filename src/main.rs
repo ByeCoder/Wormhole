@@ -705,11 +705,7 @@ fn print_summary(config: &Config) {
         );
     }
     if config.tunnel.transport == TransportKind::Auto {
-        let names: Vec<&str> = config
-            .auto_transports()
-            .iter()
-            .map(|k| k.name())
-            .collect();
+        let names: Vec<&str> = config.auto_transports().iter().map(|k| k.name()).collect();
         println!(
             "  auto      : {} together; the dialing side moves to the one that gets through",
             names.join(", ")

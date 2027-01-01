@@ -222,7 +222,10 @@ pub fn run_receiver(
         let _reserved = if proto.is_tcp() {
             let r = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
             let _ = r.set_reuse_address(true);
-            r.bind(&SockAddr::from(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))))?;
+            r.bind(&SockAddr::from(SocketAddr::from((
+                Ipv4Addr::UNSPECIFIED,
+                port,
+            ))))?;
             Some(r)
         } else {
             None
@@ -251,9 +254,7 @@ pub fn run_receiver(
         }
         let mut buf = vec![0u8; 65_536];
         while Instant::now() < deadline {
-            let n = unsafe {
-                libc::recv(raw.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0)
-            };
+            let n = unsafe { libc::recv(raw.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if matches!(

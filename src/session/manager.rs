@@ -348,9 +348,7 @@ impl SessionPool {
             // measured RTT so a freshly reconnected flapping link never grabs a burst.
             let rtt = match (measured, slowest) {
                 (Some(r), _) => r,
-                (None, Some(max_r))
-                    if now.saturating_duration_since(added_at) < WARMUP_WINDOW =>
-                {
+                (None, Some(max_r)) if now.saturating_duration_since(added_at) < WARMUP_WINDOW => {
                     max_r.saturating_mul(3) / 2
                 }
                 (None, Some(max_r)) => max_r,

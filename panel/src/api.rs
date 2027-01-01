@@ -1322,11 +1322,7 @@ fn pair_error(e: anyhow::Error) -> Response {
         | "bad_smart"
         | "bad_port" => error(StatusCode::BAD_REQUEST, &code),
         _ if code.starts_with("spoof_") => error(StatusCode::BAD_REQUEST, &code),
-        "busy"
-        | "has_backup"
-        | "backup_of_backup"
-        | "backup_same_entry"
-        | "backup_unsupported"
+        "busy" | "has_backup" | "backup_of_backup" | "backup_same_entry" | "backup_unsupported"
         | "no_backup" => error(StatusCode::CONFLICT, &code),
         "no_such_tunnel" => error(StatusCode::NOT_FOUND, "no_such_tunnel"),
         // `old_agent:`, and the ones that name what needs the newer version

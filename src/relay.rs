@@ -282,7 +282,11 @@ pub async fn relay_stream_resilient(
             if read_buf.capacity() < buffer_size / 4 {
                 read_buf.reserve(buffer_size);
             }
-            if ended.within(idle, from_socket.read_buf(&mut read_buf)).await? == 0 {
+            if ended
+                .within(idle, from_socket.read_buf(&mut read_buf))
+                .await?
+                == 0
+            {
                 stream.finish()?;
                 ended.set();
                 return Ok(up_total);

@@ -112,7 +112,10 @@ impl SpoofSocket {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("spoof listener needs a valid peer_ip, not {}", addrs.peer_real),
+                format!(
+                    "spoof listener needs a valid peer_ip, not {}",
+                    addrs.peer_real
+                ),
             ));
         }
         addrs.recv_port = local.port();
@@ -160,12 +163,7 @@ impl SpoofSocket {
         Self::bind(local_ip, buffer, dscp, addrs)
     }
 
-    fn bind(
-        ip: Ipv4Addr,
-        buffer: usize,
-        dscp: Option<u8>,
-        addrs: SpoofAddrs,
-    ) -> io::Result<Self> {
+    fn bind(ip: Ipv4Addr, buffer: usize, dscp: Option<u8>, addrs: SpoofAddrs) -> io::Result<Self> {
         let recv_port = addrs.recv_port;
         if recv_port == 0 {
             return Err(io::Error::new(
@@ -722,14 +720,15 @@ fn relax_rp_filter() -> Vec<(PathBuf, String)> {
             continue;
         };
         let trimmed = cur.trim();
-        if trimmed == "1" || trimmed == "2" {
-            if std::fs::write(&path, "0\n").is_ok() {
-                changed.push((path, format!("{trimmed}\n")));
-            }
+        if (trimmed == "1" || trimmed == "2") && std::fs::write(&path, "0\n").is_ok() {
+            changed.push((path, format!("{trimmed}\n")));
         }
     }
     if !changed.is_empty() {
-        debug!(interfaces = changed.len(), "relaxed strict ipv4 rp_filter for spoof");
+        debug!(
+            interfaces = changed.len(),
+            "relaxed strict ipv4 rp_filter for spoof"
+        );
     }
     changed
 }
