@@ -65,16 +65,17 @@ enum Command {
         /// The certificate file (`tunnel.tls.cert` of the listening side).
         cert: PathBuf,
     },
-    /// Measure a running tunnel's speed and latency, through its own sessions. Run it
-    /// on the entry side, in either mode, while the tunnel is up.
+    /// Measure the most a running tunnel carries, and its latency, through its own
+    /// sessions. Run it on the entry side, in either mode, while the tunnel is up.
     Speedtest {
         #[arg(short, long, default_value = "/etc/wormhole/config.toml")]
         config: PathBuf,
         /// Seconds each of the download and upload phases lasts (1-60).
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = Options::default().seconds)]
         seconds: u64,
-        /// Parallel streams in those phases (1-16).
-        #[arg(long, default_value_t = 4)]
+        /// Parallel streams in those phases (1-64). The default fills any tunnel; fewer show
+        /// what a few connections get.
+        #[arg(long, default_value_t = Options::default().streams)]
         streams: usize,
         /// Skip the UDP test.
         #[arg(long)]
@@ -87,6 +88,67 @@ enum Command {
         #[arg(short, long, default_value = "/etc/wormhole/config.toml")]
         config: PathBuf,
         /// Also write the list to this file, in the form `resolvers_file` reads.
+        #[arg(long)]
+        save: Option<PathBuf>,
+    },
+    /// Test which forged source IPv4 addresses reach the other server unblocked (run
+    /// `recv` on the target server first, then `send` on the source server).
+    SpoofScan {
+        #[command(subcommand)]
+        action: SpoofScanCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum SpoofScanCmd {
+    /// Send forged probe packets from each IP in `--sources` to `--dst`.
+    Send {
+        /// File path or inline IPv4 / `A-B` range / `CIDR` list of forged source IPs.
+        #[arg(long)]
+        sources: String,
+        /// Real IPv4 address of the receiving server.
+        #[arg(long)]
+        dst: std::net::Ipv4Addr,
+        /// Carrier protocol: `tcp` (SYN), `tcp-ack`, `udp`, `icmp`, or `icmpv6`.
+        #[arg(long, default_value = "tcp")]
+        protocol: String,
+        /// Destination port (or ICMP identifier) on `--dst`.
+        #[arg(long, default_value_t = 8090)]
+        port: u16,
+        /// Forged source port for TCP/UDP probes.
+        #[arg(long, default_value_t = 443)]
+        src_port: u16,
+        /// Probes sent per forged source IP.
+        #[arg(long, default_value_t = 10)]
+        count: u16,
+        /// Max packets per second (0 = unthrottled).
+        #[arg(long, default_value_t = 2000)]
+        pps: u32,
+    },
+    /// Listen for forged probe packets and report which source IPs arrived within
+    /// `--max-loss`.
+    Recv {
+        /// Optional file path or inline IPv4 / `A-B` range / `CIDR` filter of candidate
+        /// source IPs (omit to report any valid probe that arrives).
+        #[arg(long)]
+        sources: Option<String>,
+        /// Carrier protocol: `tcp` (SYN), `tcp-ack`, `udp`, `icmp`, or `icmpv6`.
+        #[arg(long, default_value = "tcp")]
+        protocol: String,
+        /// Local port (or ICMP identifier) to listen on.
+        #[arg(long, default_value_t = 8090)]
+        port: u16,
+        /// Expected probes per source IP (matches `--count` on `send`).
+        #[arg(long, default_value_t = 10)]
+        count: u16,
+        /// Maximum acceptable packet loss percentage (0–100).
+        #[arg(long, default_value_t = 20.0)]
+        max_loss: f64,
+        /// Seconds to listen before printing results.
+        #[arg(long, default_value_t = 30)]
+        timeout: u64,
+        /// Write passing IPv4 addresses (one per line) to this file, ready for
+        /// `spoof_ips_file` or pasting into the panel.
         #[arg(long)]
         save: Option<PathBuf>,
     },
@@ -129,6 +191,7 @@ fn main() -> Result<()> {
             speedtest(&Config::load(&config)?, options)
         }
         Command::DnsScan { config, save } => dns_scan(&Config::load(&config)?, save),
+        Command::SpoofScan { action } => spoof_scan(action),
     }
 }
 
@@ -186,6 +249,97 @@ fn dns_scan(config: &Config, save: Option<PathBuf>) -> Result<()> {
 #[cfg(not(feature = "kcp"))]
 fn dns_scan(_: &Config, _: Option<PathBuf>) -> Result<()> {
     bail!("this build has no KCP, which dns through resolvers runs on")
+}
+
+#[cfg(all(target_os = "linux", feature = "kcp"))]
+fn spoof_scan(action: SpoofScanCmd) -> Result<()> {
+    use wormhole::transport::paqet::{packet::SpoofProto, scan};
+
+    match action {
+        SpoofScanCmd::Send {
+            sources,
+            dst,
+            protocol,
+            port,
+            src_port,
+            count,
+            pps,
+        } => {
+            let proto = SpoofProto::parse(&protocol).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown protocol {protocol:?} (expected tcp, tcp-ack, udp, icmp, or icmpv6)"
+                )
+            })?;
+            let pool = scan::load_sources(&sources).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!(
+                "sending {} {} probe(s) per IP across {} forged source IP(s) to {dst}:{port} ...",
+                count.max(1),
+                proto.name(),
+                pool.len()
+            );
+            let (sent, errs) = scan::run_sender(&pool, dst, port, src_port, proto, count, pps)?;
+            println!("done: {sent} probe(s) sent, {errs} send error(s)");
+            Ok(())
+        }
+        SpoofScanCmd::Recv {
+            sources,
+            protocol,
+            port,
+            count,
+            max_loss,
+            timeout,
+            save,
+        } => {
+            let proto = SpoofProto::parse(&protocol).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown protocol {protocol:?} (expected tcp, tcp-ack, udp, icmp, or icmpv6)"
+                )
+            })?;
+            let pool = match &sources {
+                Some(s) => Some(scan::load_sources(s).map_err(|e| anyhow::anyhow!("{e}"))?),
+                None => None,
+            };
+            println!(
+                "listening for {} probes on port/id {port} for {timeout}s (max loss {max_loss:.1}%) ...",
+                proto.name()
+            );
+            let results = scan::run_receiver(
+                pool.as_ref(),
+                port,
+                proto,
+                count,
+                max_loss,
+                std::time::Duration::from_secs(timeout.max(1)),
+            )?;
+            let passed: Vec<_> = results.iter().filter(|r| r.passed).collect();
+            for r in &passed {
+                println!(
+                    "{:<16} {:>3}/{}  {:>5.1}% loss",
+                    r.ip, r.received, r.sent, r.loss_pct
+                );
+            }
+            println!(
+                "{} IP(s) passed ({} heard in total)",
+                passed.len(),
+                results.len()
+            );
+            if let Some(path) = save {
+                let mut body = String::new();
+                for r in &passed {
+                    body.push_str(&format!("{}\n", r.ip));
+                }
+                std::fs::write(&path, body)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                println!("saved {} passing IP(s) to {}", passed.len(), path.display());
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "kcp")))]
+fn spoof_scan(_: SpoofScanCmd) -> Result<()> {
+    bail!("spoof-scan is only supported on Linux builds with the `kcp` feature")
 }
 
 /// `wormhole check`: validates a config (a file, or standard input for `-`) and prints its
@@ -473,8 +627,7 @@ fn print_summary(config: &Config) {
             println!("  download  : {dl} ({dt})");
         }
     }
-    if config.tunnel.transport == TransportKind::Auto && !config.tunnel.fallback_remotes.is_empty()
-    {
+    if !config.tunnel.fallback_remotes.is_empty() {
         let remotes: Vec<&str> = config.remotes().collect();
         println!("  remotes   : {} (in this order)", remotes.join(", "));
     }
@@ -552,7 +705,15 @@ fn print_summary(config: &Config) {
         );
     }
     if config.tunnel.transport == TransportKind::Auto {
-        println!("  auto      : tcpmux, kcp and ws together; the dialing side moves to the one that gets through");
+        let names: Vec<&str> = config
+            .auto_transports()
+            .iter()
+            .map(|k| k.name())
+            .collect();
+        println!(
+            "  auto      : {} together; the dialing side moves to the one that gets through",
+            names.join(", ")
+        );
     }
     if config.tunnel.transport == TransportKind::Multi {
         if let Ok(members) = config.multi_members() {
@@ -569,9 +730,17 @@ fn print_summary(config: &Config) {
         let kcp = config.kcp();
         let t = kcp.timing();
         let carrier = match config.tunnel.transport {
-            TransportKind::Paqet => "raw IPv4 TCP",
-            TransportKind::Spoof => "raw IPv4 TCP with a forged source",
-            _ => "UDP",
+            TransportKind::Paqet => "raw IPv4 TCP".to_string(),
+            TransportKind::Spoof => match &config.tunnel.spoof {
+                Some(sp) => format!(
+                    "forged IPv4 (send={}, recv={}, {} source IP(s))",
+                    sp.effective_send_protocol().name(),
+                    sp.effective_recv_protocol().name(),
+                    sp.source_pool().map_or(0, |p| p.len())
+                ),
+                None => "forged IPv4".to_string(),
+            },
+            _ => "UDP".to_string(),
         };
         println!(
             "  {}      : mode={} (nodelay={} interval={}ms resend={} no_congestion={}) \
@@ -619,6 +788,21 @@ fn print_summary(config: &Config) {
         tuning.buffer_size,
         tuning.keepalive.as_secs()
     );
+    if let Some(s) = &tuning.sockopt {
+        let set = [
+            s.mss.map(|v| format!("mss={v}")),
+            s.user_timeout_secs.map(|v| format!("user_timeout={v}s")),
+            s.congestion.as_ref().map(|v| format!("congestion={v}")),
+            s.interface.as_ref().map(|v| format!("interface={v}")),
+            s.mark.map(|v| format!("mark={v}")),
+            (!s.custom.is_empty()).then(|| format!("custom={}", s.custom.len())),
+        ];
+        let set: Vec<String> = set.into_iter().flatten().collect();
+        println!("  sockopt   : {} on tunnel connections", set.join(" "));
+        if let Err(e) = wormhole::transport::sockopt::probe(s) {
+            println!("  warning   : {e}");
+        }
+    }
     if let Some(dscp) = tuning.dscp {
         let name = Dscp::name_of(dscp).map_or(String::new(), |n| format!(" ({n})"));
         let sockets = if config.tunnel.transport == TransportKind::Quic {

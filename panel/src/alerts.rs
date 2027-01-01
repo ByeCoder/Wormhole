@@ -15,7 +15,7 @@
 //! A tunnel can also be connected and still let no one through: every stream taken, or
 //! the target down. The entry side's health probe finds that ([`ProbeStatus`]); a few
 //! failed probes in a row are told like a tunnel going down. A tunnel whose streams are
-//! nearly all taken is told about once, before it gets there. An `auto` tunnel that has
+//! nearly all taken is told about once, before it gets there. A tunnel that has
 //! moved to another transport or address, and stayed there, is told about too.
 //!
 //! No clock and no network in here: `step` is given the time, so it is tested directly.
@@ -37,7 +37,7 @@ pub const STARTUP_GRACE: i64 = 60;
 /// Failed health probes in a row (15 s apart) before a tunnel counts as letting no one
 /// through.
 const BLOCKED_AFTER: u32 = 3;
-/// How long an `auto` tunnel has to stay on another transport or address before that is
+/// How long a tunnel has to stay on another transport or address before that is
 /// told about.
 const MOVED_AFTER: i64 = 30;
 /// Share of the streams in use, in tenths, at which a tunnel is told to be nearly full,
@@ -87,6 +87,8 @@ pub enum Notice {
         /// The other tunnels between the same two servers that are down too: when there are
         /// some, it is the path between the servers, not this tunnel.
         also: Vec<String>,
+        /// How it stands with its backup server, when it has one (`crate::standby`).
+        backup: Option<Backup>,
     },
     TunnelUp {
         name: String,
@@ -108,7 +110,7 @@ pub enum Notice {
         name: String,
         blocked_secs: i64,
     },
-    /// An `auto` tunnel uses another transport or another address of the other server now.
+    /// A tunnel uses another transport or another address of the other server now.
     TunnelMoved {
         name: String,
         from: Way,
@@ -130,7 +132,23 @@ pub enum Notice {
     },
 }
 
-/// What an `auto` tunnel's connections use: the transport, and the address they go to (not
+/// How a tunnel that went down stands with its backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Backup {
+    /// It has one, and that is connected: users can go in at `server` (at `addr`, when its
+    /// address is known).
+    Ready {
+        name: String,
+        server: String,
+        addr: Option<String>,
+    },
+    /// It has one, which is not connected either.
+    DownToo { name: String },
+    /// It is itself the backup of this tunnel.
+    Of(String),
+}
+
+/// What a tunnel's connections use: the transport, and the address they go to (not
 /// known from an older dialing side).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Way {
@@ -146,7 +164,7 @@ impl Way {
     }
 }
 
-/// The way an `auto` tunnel is known to use, and another one it has been seen on since.
+/// The way a tunnel is known to use, and another one it has been seen on since.
 #[derive(Debug)]
 struct Route {
     /// The server that dials and the addresses it has: when they change the tunnel was
@@ -190,7 +208,7 @@ pub struct Alerter {
     busy: HashSet<String>,
     /// Nearly full tunnels found by the last look, to be told.
     busy_due: Vec<Notice>,
-    /// The way each connected `auto` tunnel uses.
+    /// The way each connected tunnel that has several uses.
     routes: HashMap<String, Route>,
     /// When each subject was last announced down.
     announced: HashMap<String, VecDeque<i64>>,
@@ -198,6 +216,8 @@ pub struct Alerter {
     unstable: HashSet<String>,
     /// Recoveries found by the last look, to be told.
     recoveries: Vec<(String, bool, Notice)>,
+    /// Each backup tunnel's main one.
+    backups: HashMap<String, String>,
 }
 
 /// What the readings say about one tunnel: down (with why), up, or not known (the server
@@ -221,7 +241,39 @@ impl Alerter {
             announced: HashMap::new(),
             unstable: HashSet::new(),
             recoveries: Vec::new(),
+            backups: HashMap::new(),
         }
+    }
+
+    /// Which tunnels are backups, and of which (as `crate::standby::all` has them).
+    pub fn set_backups(&mut self, backups: HashMap<String, String>) {
+        self.backups = backups;
+    }
+
+    /// How tunnel `name`, which is down, stands with its backup.
+    fn backup(&self, views: &[ServerView], name: &str) -> Option<Backup> {
+        if let Some(main) = self.backups.get(name) {
+            return Some(Backup::Of(main.clone()));
+        }
+        let (backup, _) = self.backups.iter().find(|(_, main)| *main == name)?;
+        // Its entry side says it is connected: that is where users would go in.
+        let ready = views.iter().filter(|s| s.online).find(|s| {
+            s.tunnels.iter().any(|t| {
+                &t.info.name == backup
+                    && t.info.role == "entry"
+                    && t.info.status.as_ref().is_some_and(|st| st.peer.connected)
+            })
+        });
+        Some(match ready {
+            Some(s) => Backup::Ready {
+                name: backup.clone(),
+                server: s.name.clone(),
+                addr: s.addr.clone().or_else(|| s.addr_default.clone()),
+            },
+            None => Backup::DownToo {
+                name: backup.clone(),
+            },
+        })
     }
 
     /// Looks at the servers as they are now and returns what is to be told. Tracking goes
@@ -256,6 +308,11 @@ impl Alerter {
                 } else {
                     self.also_down(&key)
                 };
+                let backup = if is_server {
+                    None
+                } else {
+                    self.backup(views, &key)
+                };
                 let map = if is_server {
                     &mut self.servers
                 } else {
@@ -282,6 +339,7 @@ impl Alerter {
                         transport: t.transport.clone(),
                         peer: t.servers.iter().find(|s| **s != t.server).cloned(),
                         also,
+                        backup,
                     }),
                     Flap::FirstHeldBack => out.push(Notice::Unstable {
                         name: t.name.clone(),
@@ -567,11 +625,12 @@ impl Alerter {
         self.busy.retain(|k| present.contains(k.as_str()));
     }
 
-    /// The transport and address of each `auto` tunnel, as its dialing side says (that is the
+    /// The transport and address of each tunnel that has several ways (`auto`, or more than
+    /// one address), as its dialing side says (that is the
     /// side that chooses). While it moves its connections use both: that is no way of its own.
     fn look_at_routes(&mut self, views: &[ServerView], now: i64) {
         for s in views.iter().filter(|s| s.online) {
-            for t in s.tunnels.iter().filter(|t| t.info.transport == "auto") {
+            for t in s.tunnels.iter().filter(|t| has_ways(&t.info)) {
                 let (Some(remote), Some(peer)) = (
                     &t.info.remote,
                     (t.info.status.as_ref())
@@ -609,14 +668,14 @@ impl Alerter {
                 }
             }
         }
-        // One that is gone, or is not `auto` any more.
-        let autos: HashSet<&str> = views
+        // One that is gone, or has one way now.
+        let several: HashSet<&str> = views
             .iter()
             .flat_map(|s| &s.tunnels)
-            .filter(|t| t.info.transport == "auto")
+            .filter(|t| has_ways(&t.info))
             .map(|t| t.info.name.as_str())
             .collect();
-        self.routes.retain(|k, _| autos.contains(k.as_str()));
+        self.routes.retain(|k, _| several.contains(k.as_str()));
     }
 
     /// The tunnels that have been on another way for [`MOVED_AFTER`]. One that moves again
@@ -653,6 +712,11 @@ impl Alerter {
         self.unstable.remove(subject);
         Flap::Send
     }
+}
+
+/// Whether a tunnel's dialing side has more than one way to go.
+fn has_ways(t: &crate::wire::TunnelInfo) -> bool {
+    t.transport == "auto" || !t.fallback_remotes.is_empty()
 }
 
 fn subject(is_server: bool, key: &str) -> String {
@@ -749,6 +813,7 @@ mod tests {
                 listen: None,
                 remote: None,
                 fallback_remotes: Vec::new(),
+                auto_transports: Vec::new(),
                 forwards: Vec::new(),
                 active: Some(true),
                 status: up.map(status),
@@ -835,10 +900,54 @@ mod tests {
                 transport: "tcpmux".into(),
                 peer: None,
                 also: Vec::new(),
+                backup: None,
             }]
         );
         // Said once.
         assert!(a.step(&down, 60, R).is_empty());
+    }
+
+    #[test]
+    fn a_tunnel_that_goes_down_says_whether_its_backup_can_take_over() {
+        let told = |backup_up: bool| {
+            let mut a = settled();
+            a.set_backups(HashMap::from([("t2".into(), "t".into())]));
+            // The main entry server is off: only the exit can still say the tunnel is down.
+            let views = [
+                server("a", false, vec![tunnel("t", "entry", None)]),
+                ServerView {
+                    addr_default: Some("5.6.7.8".into()),
+                    ..server("b", true, vec![tunnel("t2", "entry", Some(backup_up))])
+                },
+                server(
+                    "x",
+                    true,
+                    vec![
+                        tunnel("t", "exit", Some(false)),
+                        tunnel("t2", "exit", Some(backup_up)),
+                    ],
+                ),
+            ];
+            a.step(&views, 0, R);
+            a.step(&views, 30, R)
+                .into_iter()
+                .filter_map(|n| match n {
+                    Notice::TunnelDown { name, backup, .. } => Some((name, backup)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let ready = Backup::Ready {
+            name: "t2".into(),
+            server: "B".into(),
+            addr: Some("5.6.7.8".into()),
+        };
+        assert_eq!(told(true), [("t".to_owned(), Some(ready))]);
+        let both = [
+            ("t", Backup::DownToo { name: "t2".into() }),
+            ("t2", Backup::Of("t".into())),
+        ];
+        assert_eq!(told(false), both.map(|(n, b)| (n.to_owned(), Some(b))));
     }
 
     #[test]
@@ -1152,6 +1261,24 @@ mod tests {
         peer.transport = Some(transport.into());
         peer.remote = Some(remote.into());
         t
+    }
+
+    #[test]
+    fn a_tunnel_of_one_transport_that_moved_to_another_address_is_told() {
+        let mut a = settled();
+        let at = |remote: &str| {
+            let mut t = auto("kcp", remote, "1.1.1.1:1");
+            t.info.transport = "kcp".into();
+            t.info.fallback_remotes = vec!["2.2.2.2:1".into()];
+            [server("b", true, vec![t])]
+        };
+        assert!(a.step(&at("1.1.1.1:1"), 0, R).is_empty());
+        assert!(a.step(&at("2.2.2.2:1"), 10, R).is_empty());
+        let told = a.step(&at("2.2.2.2:1"), 50, R);
+        assert!(
+            matches!(&told[..], [Notice::TunnelMoved { to, .. }] if to.remote.as_deref() == Some("2.2.2.2:1")),
+            "{told:?}"
+        );
     }
 
     #[test]

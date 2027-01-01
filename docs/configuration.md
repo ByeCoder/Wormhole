@@ -22,7 +22,8 @@ Unknown keys are errors, so a typo is caught rather than ignored.
 | `transport` | `auto`, `multi`, `tcp`, `tcpmux`, `ws`, `wss`, `quic`, `kcp`, `paqet`, `spoof`, `icmp`, `dns`, `grpc`, `xhttp`, `shadowtls` | `tcp` | Same on both sides. `auto` is *smart* in the panel. See [Transports](transports.md). |
 | `listen` | `host:port` | | Listening side: entry in reverse mode, exit in direct mode. |
 | `remote` | `host:port` | | Dialing side: the other side's address (or a CDN edge). Resolved on every attempt. |
-| `fallback_remotes` | up to 3 `host:port` | `[]` | Dialing side, `transport = "auto"` only (1.3.0+): more addresses of the other side, tried in order when `remote` does not get through. Not with `mux.spread` or `separate_download`. See [Transports](transports.md#more-than-one-address). |
+| `fallback_remotes` | up to 3 `host:port` | `[]` | Dialing side, with mux: other addresses of the same server, tried in order after `remote` ([more than one address](transports.md#more-than-one-address)). From 1.3.0 with `auto`, from 1.5.0 with the other mux transports (not with `multi`, `mux.spread`, or `separate_download`). |
+| `auto_transports` | list of `tcpmux`, `kcp`, `ws`, `quic`, `wss` | `["tcpmux", "kcp", "ws"]` | Only with `auto`: the transports it opens and tries, in order ([smart](transports.md#smart-auto)). Same on both sides; from 1.5.0. |
 | `separate_download` | `true`, `false` | `false` | Split each multiplexed session across two paired connections — one for uplink (`entry -> exit`) and one for downlink (`exit -> entry`) — over any single-connection transport except `quic`, `auto` and `multi` (1.4.0+ on both sides). Turns mux on automatically. See [Transports](transports.md#separate-download). |
 | `download_remote` | `host:port` | `remote` | Dialing side, with `separate_download = true`: optional distinct address/port (for example direct server IP instead of CDN edge) dialed for the downlink leg. |
 | `download_listen` | `host:port` | `listen` | Listening side, with `separate_download = true`: optional second listener address/port for the downlink leg. Required when `download_transport` differs from `transport`. |
@@ -30,7 +31,7 @@ Unknown keys are errors, so a typo is caught rather than ignored.
 | `token` | at least 16 characters | required | Same on both sides. Generate with `wormhole token`. |
 | `encryption` | `auto`, `chacha20-poly1305`, `aes-256-gcm`, `none` | `auto` | `auto` dials with AES-256-GCM on CPUs with AES instructions, else ChaCha20-Poly1305, and accepts either. `none` only authenticates; set it on both sides or neither. `quic` always uses TLS 1.3: leave `auto`. |
 | `pool` | at least 1 | `8` | Reverse mode without mux: idle connections the exit keeps open. |
-| `speedtest` | `true`, `false` | `true` | The exit answers speed test streams from `wormhole speedtest` on the entry side (at most 32 at once). They only produce, read and echo data. See [Speed test](speedtest.md). |
+| `speedtest` | `true`, `false` | `true` | The exit answers speed test streams from `wormhole speedtest` on the entry side (at most 136 at once). They only produce, read and echo data. See [Speed test](speedtest.md). |
 
 ## `[tunnel.mux]`
 
@@ -45,7 +46,7 @@ or off on both sides.
 | `stream_window` | 16 KiB - 16 MiB | profile | Bytes a stream may have in flight. One stream moves at most one window per round trip. |
 | `max_lifetime_secs` | at least 60 | off | Replace each connection after this long (streams on it finish first). |
 | `coalesce` | `true`, `false` | on (`gaming`: off) | Gather frames into larger writes (speed) or write each at once (latency). |
-| `ping_interval_secs` | 1-600 | `tuning.keepalive_secs` | Pings; a peer silent for twice this long is dead. Also QUIC's keep-alive. Keep it at 90 or less behind a CDN. |
+| `ping_interval_secs` | 1-600 | `tuning.keepalive_secs`; 2 with `auto` or `fallback_remotes` | Pings; a peer silent for twice this long (or 20 s on `multi` / `mux.spread`) is dead. Also QUIC's keep-alive. Keep it at 90 or less behind a CDN. |
 | `datagram_buffer` | 16 KiB - 64 MiB | profile | UDP bytes a session queues for sending; more are dropped. |
 | `datagram_queue` | 8-65536 | profile | UDP packets each flow queues on the receiving side; the oldest are dropped. |
 | `notsent_lowat` | 0, or 4 KiB - 16 MiB | 16384 | `TCP_NOTSENT_LOWAT` on TCP connections carrying mux, so UDP and new data are not stuck behind a kernel backlog. 0 turns it off. Linux only. |
@@ -104,6 +105,51 @@ root certificates.
 | `fast2` | on | 20 ms | 2 | off |
 | `fast3` | on | 10 ms | 2 | off |
 
+## `[tunnel.sockopt]`
+
+Kernel options for this side's tunnel connections over TCP (`tcp`, `tcpmux`, `ws`, `wss`,
+`grpc`, `xhttp`, `shadowtls`, and the TCP members of `auto` and `multi`), Linux only.
+Everything is unset by default and keeps the system's value; most tunnels need none of it.
+The connections of users and to targets are not touched. `quic`, `kcp`, `paqet`, `spoof`,
+`icmp`, and `dns` do not use the kernel's TCP and refuse the table; `auto` and `multi` apply
+it only on their TCP members.
+
+| Key | Values | Notes |
+|---|---|---|
+| `mss` | 536-8960 bytes | `TCP_MAXSEG`, the largest segment. For a path that loses larger packets: the tunnel connects, then stalls. Set on one side, it holds for both directions. |
+| `user_timeout_secs` | 5-3600 | `TCP_USER_TIMEOUT`: a connection whose data is not acknowledged for this long is closed. The kernel by itself retries for about 15 minutes. Most useful without mux, whose pings find a dead link anyway. |
+| `congestion` | `bbr`, `cubic`, ... | `TCP_CONGESTION`, for what this side sends. If the kernel does not have it, the tunnel runs with the system's and says so in the log. |
+| `interface` | a name such as `eth1` | `SO_BINDTODEVICE`: the tunnel's connections use only this interface, listening side too. |
+| `mark` | 1-4294967295 | `SO_MARK`, for `ip rule` and nftables. |
+| `custom` | a list, at most 16 | Any other option by its numbers (below). |
+
+```toml
+[tunnel.sockopt]
+mss = 1360
+user_timeout_secs = 20
+congestion = "bbr"
+interface = "eth1"
+mark = 100
+```
+
+Except for `congestion`, an option the kernel refuses stops the connection and is named in
+the log, so a wrong interface never sends the tunnel another way without a word. `wormhole
+check` tries them all. In the panel they are under **TCP socket options** in the wizard and
+on a tunnel's edit page (1.5.0 or newer on the server that has them).
+
+**`custom`** is a raw `setsockopt` call. A whole number is passed as a C `int`, text as its
+bytes; `level` is 6 (TCP) unless set. It is set before the socket connects or listens, and
+accepted connections take over what the kernel lets them. Wormhole sets `TCP_NODELAY`,
+keep-alive, `dscp` and `notsent_lowat` after it: use their own keys for those. A wrong
+number can slow the tunnel down or stop it, so the panel shows only how many there are and
+keeps them.
+
+```toml
+[[tunnel.sockopt.custom]]
+opt = 10          # TCP_WINDOW_CLAMP
+value = 1048576
+```
+
 ## `[[forward]]` (entry only)
 
 One table per rule; as many as needed.
@@ -116,7 +162,7 @@ One table per rule; as many as needed.
 | `duplicate` | 1-3 | 1 | UDP: send each packet this many times in all, both ways. Copies go only where packets may be lost (`kcp`, `quic`). |
 | `duplicate_gap_ms` | 0-50 | 5 | Time between the copies of a packet. |
 | `proxy_protocol` | `v1`, `v2` | off | TCP rules (`tcp`, `tcp+udp`): the exit starts every connection to the target with a PROXY protocol header carrying the user's address. See below. |
-| `direct_download` | `true`, `false` | `false` | Marks the rule for client direct-from-exit separate download (`3x-ui` / Xray XHTTP `downloadSettings`, 1.4.0+): users upload via the entry (`listen`) and download directly from the exit (`target` port). Enables the ready-to-copy XHTTP share-link & subscription converter on the tunnel's panel page. See [Transports](transports.md#separate-download). |
+| `direct_download` | `true`, `false` | `false` | Marks the rule for client direct-from-exit separate download (`3x-ui` / Xray XHTTP `downloadSettings`, 1.4.0+): users upload via the entry (`listen`) and download directly from the exit (`target` port). Enables the ready-to-copy XHTTP share-link & subscription converter on the tunnel's panel page. See [Half tunnel](direct-download.md) and [Transports](transports.md#separate-download). |
 
 ### Real user addresses (`proxy_protocol`)
 
@@ -202,8 +248,14 @@ differs, where the protocol can tell.
 
 | Key | Values | Default | Meaning |
 |---|---|---|---|
-| `spoof_ip` | IPv4 | — | This side's forged source address. Exclusive with `spoof_ips`. |
-| `spoof_ips` | list of IPv4 | — | Forged source addresses, used round-robin (one per packet). |
-| `peer_ip` | IPv4 | — | The peer's real address, where replies go. Required on the listening side. |
-| `peer_spoof_ip` | IPv4 | — | Optional receive filter: the source the peer forges. |
-| `port` | 1–65535 | the tunnel's port | Forged TCP source port. |
+| `spoof_ip` | IPv4, `A-B` range, or CIDR (`/8`–`/32`) | — | This side's forged source address or range (1.5.0+ for ranges/CIDRs). Exclusive with `spoof_ips`. |
+| `spoof_ips` | list of IPv4 / `A-B` / CIDR | — | Forged source addresses or ranges, cycled round-robin across packets. |
+| `spoof_ips_file` | file path | — | File of forged source IPv4s, ranges, CIDRs or `wormhole spoof-scan` output lines (`#` comments allowed; 1.5.0+). May be used alone or alongside `spoof_ip` / `spoof_ips`. |
+| `peer_ip` | IPv4 | — | The peer's real IPv4 address, where replies go. Required on the listening side. |
+| `peer_spoof_ip` | IPv4, `A-B` range, or CIDR | — | Optional receive filter: the forged source IP or range the peer sends from. |
+| `protocol` | `tcp`, `udp`, `icmp`, `icmpv6`, `tcp-ack` | `tcp` | Carrier protocol for both directions (`tcp` sends SYN segments; `icmpv6` sends IP protocol `58` over IPv4; 1.5.0+). |
+| `send_protocol` | `tcp`, `udp`, `icmp`, `icmpv6`, `tcp-ack` | `protocol` | Outgoing carrier protocol override for asymmetric paths (1.5.0+). |
+| `recv_protocol` | `tcp`, `udp`, `icmp`, `icmpv6`, `tcp-ack` | `protocol` | Incoming carrier protocol override for asymmetric paths (1.5.0+). |
+| `recv_port` | 1–65535 | `remote`'s port | Dialing side only: local receive port (or ICMP identifier) so the dialer does not collide with forwarded ports like `443` (1.5.0+). |
+| `peer_port` | 1–65535 | `listen`'s port | Listening side only: destination port (or ICMP identifier) on `peer_ip`, matching the dialer's `recv_port` (1.5.0+). |
+| `port` | 1–65535 | the receive port | Forged TCP/UDP source port. |

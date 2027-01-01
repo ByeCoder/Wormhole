@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{debug, warn};
 
-use crate::alerts::{Alerter, Notice, Rules, Way};
+use crate::alerts::{Alerter, Backup, Notice, Rules, Way};
 use crate::auth::now;
 use crate::db::Db;
 use crate::hub::{Hub, ServerView};
@@ -465,6 +465,7 @@ async fn alert_loop(hub: Arc<Hub>) {
                 continue;
             }
         };
+        alerter.set_backups(crate::standby::all(&hub.db).unwrap_or_default());
         let mut notices = alerter.step(&views, at, s.rules());
         notices.extend(quota_notices(&hub, &views));
         let speaking = s.ready()
@@ -834,6 +835,39 @@ pub mod text {
         }
     }
 
+    /// What a tunnel's backup server means for its users now.
+    fn backup_line(out: &mut String, fa: bool, backup: &Backup) {
+        let _ = match backup {
+            Backup::Ready { name, server, addr } => {
+                let (name, server) = (esc(name), esc(server));
+                let addr = addr
+                    .as_ref()
+                    .map_or_else(String::new, |a| format!(" (<code>{}</code>)", esc(a)));
+                if fa {
+                    write!(out, "🛟 سرور پشتیبان <b>{server}</b>{addr} وصل و آماده است (تانل {name}). کاربرها می‌توانند از آن وصل شوند.")
+                } else {
+                    write!(out, "🛟 The backup server <b>{server}</b>{addr} is connected and ready (tunnel {name}). Users can connect to it.")
+                }
+            }
+            Backup::DownToo { name } if fa => {
+                write!(out, "⚠️ پشتیبانش (تانل {}) هم وصل نیست.", esc(name))
+            }
+            Backup::DownToo { name } => {
+                write!(
+                    out,
+                    "⚠️ Its backup (tunnel {}) is not connected either.",
+                    esc(name)
+                )
+            }
+            Backup::Of(main) if fa => {
+                write!(out, "این پشتیبانِ تانل <b>{}</b> است.", esc(main))
+            }
+            Backup::Of(main) => {
+                write!(out, "It is the backup of tunnel <b>{}</b>.", esc(main))
+            }
+        };
+    }
+
     pub fn notices(fa: bool, list: &[Notice]) -> String {
         let mut out = String::new();
         for notice in list {
@@ -870,6 +904,7 @@ pub mod text {
                     transport,
                     peer,
                     also,
+                    backup,
                 } => {
                     let (name, server) = (esc(name), esc(server));
                     if fa {
@@ -913,6 +948,10 @@ pub mod text {
                         } else {
                             let _ = write!(out, "\nThese tunnels between the same two servers are down too: {list}. So it is the path between the servers, not this tunnel.");
                         }
+                    }
+                    if let Some(b) = backup {
+                        out.push('\n');
+                        backup_line(&mut out, fa, b);
                     }
                 }
                 Notice::TunnelUp { name, down_secs } => {
@@ -1569,6 +1608,7 @@ mod tests {
                 transport: String::new(),
                 peer: None,
                 also: Vec::new(),
+                backup: None,
             },
             Notice::TunnelUp {
                 name: "t".into(),
@@ -1593,6 +1633,11 @@ mod tests {
             transport: "tcpmux".into(),
             peer: Some("Frankfurt".into()),
             also: vec!["t2".into(), "t3".into()],
+            backup: Some(Backup::Ready {
+                name: "t9".into(),
+                server: "Shi<raz".into(),
+                addr: Some("5.6.7.8".into()),
+            }),
         }];
         let en = text::notices(false, &notes);
         assert!(en.contains("tcp between Tehran and Frankfurt"), "{en}");
@@ -1601,10 +1646,13 @@ mod tests {
             "{en}"
         );
         assert!(en.contains("down too: t2, t3"), "{en}");
+        let ready = "<b>Shi&lt;raz</b> (<code>5.6.7.8</code>)";
+        assert!(en.contains(&format!("server {ready} is connected")), "{en}");
         let fa = text::notices(true, &notes);
         assert!(fa.contains("tcp بین Tehran و Frankfurt"), "{fa}");
         assert!(fa.contains("احتمالاً: اتصال با یک ریست بریده شد"), "{fa}");
         assert!(fa.contains("t2، t3"), "{fa}");
+        assert!(fa.contains(&format!("پشتیبان {ready} وصل")), "{fa}");
     }
 
     #[test]

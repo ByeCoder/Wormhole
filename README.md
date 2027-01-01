@@ -66,7 +66,14 @@ From there, everything's in the browser:
 2. use the wizard to make a tunnel between any two of them,
 3. done! 🎉
 
-## New in 1.4.0 ✨
+## New in 1.5.0 ✨
+
+- **Fuzzy, zero-drop [`multi` transport](docs/transports.md#multi) & full-pool bandwidth scaling:** fuzzy multi-metric session scoring (RTT, jitter, in-flight pings, decaying drop strikes, throughput bonus & `±15%` jitter), `64 KiB` initial-byte stream replay on early drop or `3 s` stall (keeping Instagram, Reels & video streams smooth), no false keepalive drops under bursts, and `>= 2` sessions per member to grow aggregate bandwidth across all healthy transports.
+- **[Backup entry server](docs/panel.md#a-backup-server), custom [`smart` choices](docs/transports.md#smart-auto) & universal [backup addresses](docs/transports.md#more-than-one-address):** pair a second always-on entry server to the same exit (with automatic port sync, one-click swap & Telegram status), pick and order `tcpmux`, `kcp`, `ws`, sealed `quic` and self-signed `wss` in `smart` (`auto_transports`), and give *any* mux transport up to four ordered `fallback_remotes`.
+- **Linux [`[tunnel.sockopt]`](docs/configuration.md#tunnelsockopt), 64-stream [speed test](docs/speedtest.md) & [Half tunnel](docs/direct-download.md) check:** tune `mss`, `congestion`, `user_timeout_secs`, `interface` (`SO_BINDTODEVICE`), `mark` and raw `setsockopt` options in the panel; measure sustained 5 s peak capacity with 64 parallel streams × 15 s; and convert & verify Xray / `3x-ui` XHTTP direct-download links in the new **Half tunnel** tab.
+- **Overhauled [`spoof` transport](docs/transports.md#spoof) (`ParsaKSH/spoof-tunnel` parity) & `wormhole spoof-scan`:** multi-protocol & asymmetric carriers (`tcp` SYN, `udp`, `icmp`, `icmpv6` proto 58 over IPv4, `tcp-ack`) with `DF = 0` + IPv4 fragmentation, compact IPv4 `A-B` range / CIDR / file pools, shared `SpoofDialMux`, separate `recv_port` / `peer_port`, scoped kernel `RST` / `SYN,ACK` / `ICMP echo-reply` suppression + automatic `rp_filter` handling, and `wormhole spoof-scan recv` / `send`.
+
+### Added in 1.4.0
 
 - **[Use separate download](docs/transports.md#separate-download) — inside Wormhole tunnels & direct from exit (`3x-ui` / Xray XHTTP):**
   - **Server-to-server split connections:** tick **Use separate download** on any single-connection transport (`tcp`, `tcpmux`, `ws`, `wss`, `kcp`, `paqet`, `spoof`, `icmp`, `dns`, `grpc`, `xhttp`, `shadowtls`) to carry uplink (`entry -> exit`) and downlink (`exit -> entry`) over two paired connections — on the same port or with a separate download IP, port and transport (e.g. upload via CDN `xhttp`/`wss`, download direct via `tcpmux`/`kcp`).
@@ -106,7 +113,7 @@ Everything else is on the website, in English and Persian:
 | [The manager script](https://byecoder.github.io/Wormhole/docs/manager/) | installing, updating, the menu |
 | [Transports](https://byecoder.github.io/Wormhole/docs/transports/) · [Which one?](https://byecoder.github.io/Wormhole/docs/how-it-works/) · [Paqet](https://byecoder.github.io/Wormhole/docs/paqet/) | picking and tuning |
 | [Configuration reference](https://byecoder.github.io/Wormhole/docs/configuration/) | every setting, with defaults and limits |
-| [UDP and games](https://byecoder.github.io/Wormhole/docs/udp-and-games/) · [VPNs](https://byecoder.github.io/Wormhole/docs/vpn/) · [CDN](https://byecoder.github.io/Wormhole/docs/cdn/) | specific setups |
+| [UDP and games](https://byecoder.github.io/Wormhole/docs/udp-and-games/) · [Half tunnel](https://byecoder.github.io/Wormhole/docs/direct-download/) · [VPNs](https://byecoder.github.io/Wormhole/docs/vpn/) · [CDN](https://byecoder.github.io/Wormhole/docs/cdn/) | specific setups |
 | [Without GitHub](https://byecoder.github.io/Wormhole/docs/offline/) · [Troubleshooting](https://byecoder.github.io/Wormhole/docs/troubleshooting/) · [Security](https://byecoder.github.io/Wormhole/docs/security/) | offline ops & when something's off |
 | [Changelog](CHANGELOG.md) | what changed in each version |
 

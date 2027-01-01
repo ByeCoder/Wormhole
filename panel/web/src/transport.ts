@@ -58,6 +58,33 @@ export function reverseOk(host: string, port: string): boolean {
   return /^[A-Za-z0-9.\-:\[\]]{1,253}$/.test(h) && /^\d{1,5}$/.test(port.trim()) && +port >= 1 && +port <= 65534;
 }
 
+/** The transports of a smart tunnel that names none (the core's own list). */
+export const SMART_CORE = ["tcpmux", "kcp", "ws"];
+
+/** Where a smart tunnel on `port` has each of its transports, like `UDP 3081`. */
+export const smartPort = (kind: string, port: number): string => `${["kcp", "quic"].includes(kind) ? "UDP" : "TCP"} ${port + smartOffset(kind)}`;
+const smartOffset = (kind: string): number => (kind === "wss" ? 2 : ["ws", "quic"].includes(kind) ? 1 : 0);
+
+/** How many ports after its own a tunnel takes (`auto` by its chosen transports, `multi` by its members). */
+export const portsAfter = (transport: string, kinds: string[] = [], multiCount = 0): number =>
+  transport === "auto" ? Math.max(...(kinds.length ? kinds : SMART_CORE).map(smartOffset)) : transport === "multi" ? Math.max(0, multiCount - 1) : 0;
+
+/** The ports of a smart tunnel, for a firewall. */
+export const smartPorts = (kinds: string[], port: string, lang: string): string =>
+  (kinds.length ? kinds : SMART_CORE).map((k) => `\u2066${smartPort(k, +port)}\u2069`).join(lang === "fa" ? "، " : ", ");
+
+/** Whether a version is `min` or newer (`1.5.0-beta.1`, `v1.5.0`); a beta is older than its release, and what is not a version is not. */
+export function releaseAtLeast(version: string, min: string): boolean {
+  const parts = (v: string) => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-\D*(\d+))?/.exec(v.trim());
+    return m && [+m[1], +m[2], +m[3], m[4] === undefined ? Infinity : +m[4]];
+  };
+  const [a, b] = [parts(version), parts(min)];
+  if (!a || !b) return false;
+  const at = a.findIndex((x, i) => x !== b[i]);
+  return at < 0 || a[at] > b[at];
+}
+
 /** `host:port`, an IPv6 address in brackets. */
 export const hostPort = (host: string, port: number | string) => (host.includes(":") && !host.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`);
 

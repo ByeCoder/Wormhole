@@ -22,7 +22,7 @@ use crate::mux::{MuxSession, MuxStream};
 use quic::{QuicSession, QuicStream};
 
 pub use crate::mux::ResetReason;
-pub use manager::{is_full, maintain, SessionPool};
+pub use manager::{is_full, maintain, PooledStream, SessionPool};
 
 /// The way a session of an `auto` or `multi` tunnel took.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,11 +77,19 @@ impl Session {
         }
     }
 
-    /// The way an `auto` tunnel's session took; `None` for the other tunnels.
+    /// The way the session of a tunnel with several took; `None` for the other tunnels.
     pub fn via(&self) -> Option<&Via> {
         match self {
             Self::Kmux(s) => s.via(),
-            Self::Quic(_) => None,
+            Self::Quic(s) => s.via(),
+        }
+    }
+
+    /// Notes which way this session took (once; later calls change nothing).
+    pub fn set_via(&self, via: Via) {
+        match self {
+            Self::Kmux(s) => s.set_via(via),
+            Self::Quic(s) => s.set_via(via),
         }
     }
 
@@ -101,6 +109,15 @@ impl Session {
         }?;
         usage.streams.fetch_add(1, Relaxed);
         Some(usage.clone())
+    }
+
+    /// Total payload bytes carried so far by this session's transport share, if tracked.
+    pub fn transport_bytes(&self) -> Option<u64> {
+        let u = match self {
+            Self::Kmux(s) => s.usage(),
+            Self::Quic(s) => s.usage(),
+        }?;
+        Some(u.sent.load(Relaxed).saturating_add(u.received.load(Relaxed)))
     }
 
     /// Opens a stream whose first bytes are `syn` (the open request). Data can be sent
@@ -180,6 +197,14 @@ impl Session {
         }
     }
 
+    /// How long an unanswered ping and total receive silence have lasted together (`kmux`).
+    pub fn stalled_for(&self) -> Option<std::time::Duration> {
+        match self {
+            Self::Kmux(s) => s.stalled_for(),
+            Self::Quic(_) => None,
+        }
+    }
+
     /// Why the session closed, once it has.
     pub fn close_reason(&self) -> Option<String> {
         match self {
@@ -192,7 +217,7 @@ impl Session {
     pub fn closed_locally(&self) -> bool {
         match self {
             Self::Kmux(s) => s.closed_locally(),
-            Self::Quic(_) => false,
+            Self::Quic(s) => s.closed_locally(),
         }
     }
 

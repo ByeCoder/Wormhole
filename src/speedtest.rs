@@ -1,26 +1,34 @@
-//! A speed test through the live tunnel: what a user's traffic really gets, with the
+//! A speed test through the live tunnel: the most it carries right now, with the
 //! transport, encryption, mux and profile in use.
 //!
 //! The entry side opens test streams to the exit side ([`KIND_SPEEDTEST`]
 //! (crate::proto::KIND_SPEEDTEST) opens, the target says what to do) and measures:
 //!
 //! * `down`: the exit sends data as fast as it can, until the entry hangs up;
-//! * `up`: the exit reads and discards;
+//! * `upload`: the exit reads, discards and says how much has arrived, so that what counts is
+//!   what got through and not what the buffers on the way took in;
+//! * `up`: the same without the answers, for an exit older than 1.5 (what was sent counts);
 //! * `echo`: the exit sends back what it gets: latency, idle and under load;
 //! * `udp`: the exit echoes datagrams (mux sessions only): loss and jitter of the
 //!   datagram path UDP forwarding uses.
 //!
+//! There is one kind of test, the fastest: enough streams to fill the tunnel whatever its
+//! window ([`MAX_STREAMS`]), and the speed is the best stretch of a few seconds
+//! ([`SUSTAINED`]), so slow start and a passing dip do not pull it down.
+//!
 //! The exit dials nothing and keeps nothing: a test stream ends when the entry ends it,
 //! and after [`MAX_STREAM`] at the latest.
 
+use std::future::{poll_fn, Future};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::time::{interval, sleep_until, timeout, timeout_at, Instant, MissedTickBehavior};
 
 use crate::channel::{Channel, Link};
@@ -31,12 +39,23 @@ use crate::wire;
 pub const MAX_STREAM: Duration = Duration::from_secs(120);
 /// Bounds for a test's settings.
 pub const MAX_SECONDS: u64 = 60;
-pub const MAX_STREAMS: usize = 32;
+pub const MAX_STREAMS: usize = 64;
+/// The most streams a daemon older than 1.5 takes.
+pub const OLD_MAX_STREAMS: usize = 32;
+/// The speed is the best stretch this long (half the phase in a shorter one). Long enough that
+/// data held back by a loss and handed over at once does not count as speed.
+pub const SUSTAINED: Duration = Duration::from_secs(5);
 
 const CHUNK: usize = 64 * 1024;
 const PING_EVERY: Duration = Duration::from_millis(100);
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
+/// How often the exit says how much of an upload has arrived.
+const COUNT_EVERY: Duration = Duration::from_millis(50);
+/// How long the exit may take to show that it counts uploads.
+const COUNT_WAIT: Duration = Duration::from_secs(5);
+/// Longest wait for the data of one phase to leave the path before the next one.
+const SETTLE: Duration = Duration::from_secs(3);
 const UDP_RATE: u64 = 64;
 const UDP_PACKET: usize = 128;
 const UDP_GRACE: Duration = Duration::from_millis(1500);
@@ -61,13 +80,43 @@ impl From<Channel> for Pipe {
 }
 
 impl Pipe {
+    /// Its two directions, to send and receive at the same time.
+    fn split(self) -> (Sender, Receiver) {
+        match self {
+            Self::Stream(s) => {
+                let s = Arc::new(s);
+                (Sender::Stream(s.clone()), Receiver::Stream(s))
+            }
+            Self::Link(l, buf) => {
+                let (read, write) = tokio::io::split(*l);
+                (Sender::Link(write), Receiver::Link(read, buf))
+            }
+        }
+    }
+
+    /// Datagrams need a session stream.
+    fn datagrams(&self) -> Option<&SessionStream> {
+        match self {
+            Self::Stream(s) => Some(s),
+            Self::Link(..) => None,
+        }
+    }
+}
+
+/// The sending half of a [`Pipe`].
+enum Sender {
+    Stream(Arc<SessionStream>),
+    Link(WriteHalf<Link>),
+}
+
+impl Sender {
     /// Sends `data`; what a test moves is counted apart in the wire counters
     /// ([`wire::Meter::tested`]), on both sides.
     async fn send(&mut self, data: Bytes) -> io::Result<()> {
         let len = data.len();
         match self {
             Self::Stream(s) => s.send(data).await?,
-            Self::Link(l, _) => {
+            Self::Link(l) => {
                 l.write_all(&data).await?;
                 l.flush().await?;
             }
@@ -75,7 +124,15 @@ impl Pipe {
         wire::meter().tested(len);
         Ok(())
     }
+}
 
+/// The receiving half of a [`Pipe`].
+enum Receiver {
+    Stream(Arc<SessionStream>),
+    Link(ReadHalf<Link>, BytesMut),
+}
+
+impl Receiver {
     /// The next chunk; `None` at the end of the stream.
     async fn recv(&mut self) -> io::Result<Option<Bytes>> {
         let chunk = match self {
@@ -92,14 +149,6 @@ impl Pipe {
             wire::meter().tested(chunk.len());
         }
         Ok(chunk)
-    }
-
-    /// Datagrams need a session stream.
-    fn datagrams(&self) -> Option<&SessionStream> {
-        match self {
-            Self::Stream(s) => Some(s),
-            Self::Link(..) => None,
-        }
     }
 }
 
@@ -125,23 +174,39 @@ fn payload() -> Bytes {
 // ---- Exit side ----
 
 /// Serves one test stream: `command` is the target of the open request.
-pub async fn serve(mut pipe: Pipe, command: &str) -> io::Result<()> {
+pub async fn serve(pipe: Pipe, command: &str) -> io::Result<()> {
     let until = Instant::now() + MAX_STREAM;
     match command {
         "down" => {
+            let (mut tx, _rx) = pipe.split();
             let chunk = payload();
             while Instant::now() < until {
-                pipe.send(chunk.clone()).await?;
+                tx.send(chunk.clone()).await?;
             }
             Ok(())
         }
         "up" => {
-            while let Ok(Ok(Some(_))) = timeout_at(until, pipe.recv()).await {}
+            let (_tx, mut rx) = pipe.split();
+            while let Ok(Ok(Some(_))) = timeout_at(until, rx.recv()).await {}
+            Ok(())
+        }
+        "upload" => {
+            let (mut tx, mut rx) = pipe.split();
+            let (mut arrived, mut told) = (0u64, None::<Instant>);
+            while let Ok(Ok(Some(chunk))) = timeout_at(until, rx.recv()).await {
+                arrived += chunk.len() as u64;
+                if told.map_or(true, |t| t.elapsed() >= COUNT_EVERY) {
+                    told = Some(Instant::now());
+                    tx.send(Bytes::copy_from_slice(&arrived.to_be_bytes()))
+                        .await?;
+                }
+            }
             Ok(())
         }
         "echo" => {
-            while let Ok(Ok(Some(chunk))) = timeout_at(until, pipe.recv()).await {
-                pipe.send(chunk).await?;
+            let (mut tx, mut rx) = pipe.split();
+            while let Ok(Ok(Some(chunk))) = timeout_at(until, rx.recv()).await {
+                tx.send(chunk).await?;
             }
             Ok(())
         }
@@ -176,7 +241,7 @@ pub async fn serve(mut pipe: Pipe, command: &str) -> io::Result<()> {
 pub struct Options {
     /// Seconds each of the download and upload phases lasts.
     pub seconds: u64,
-    /// Parallel streams in those phases.
+    /// Most parallel streams in those phases.
     pub streams: usize,
     /// Also test UDP (needs mux).
     pub udp: bool,
@@ -185,8 +250,8 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            seconds: 10,
-            streams: 4,
+            seconds: 15,
+            streams: MAX_STREAMS,
             udp: true,
         }
     }
@@ -257,7 +322,7 @@ impl Latency {
 /// Bytes moved in one direction.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rate {
-    /// Average after the warm-up.
+    /// The speed: the best stretch of [`SUSTAINED`].
     pub mbps: f64,
     /// Best second.
     pub peak_mbps: f64,
@@ -291,8 +356,8 @@ fn mbps(bytes: u64, over: Duration) -> f64 {
 }
 
 /// Prefix of the progress lines meant for programs (the panel), not for a person: `@idle`,
-/// `@download`, `@upload` and `@udp`, then the phase's result as JSON. `wormhole speedtest` does
-/// not print them.
+/// `@download`, `@upload` and `@udp`, then the phase's result as JSON. `wormhole speedtest`
+/// does not print them.
 pub const RESULT_LINE: char = '@';
 
 fn result_line(phase: &str, result: &impl Serialize) -> String {
@@ -314,7 +379,7 @@ pub async fn run<O, F>(
 ) -> io::Result<Report>
 where
     O: Fn(&'static str) -> F,
-    F: std::future::Future<Output = io::Result<Pipe>>,
+    F: Future<Output = io::Result<Pipe>>,
 {
     options.validate()?;
     let mut report = Report {
@@ -340,12 +405,14 @@ where
         measure_rate(&open, "down", options, &mut progress, "↓").await?;
     progress(result_line("download", &report.download));
     progress(format!("upload, {} streams", options.streams));
+    settle(&open, Some(report.idle.p50_ms)).await;
     (report.upload, report.upload_latency) =
         measure_rate(&open, "up", options, &mut progress, "↑").await?;
     progress(result_line("upload", &report.upload));
 
     if options.udp {
         progress("UDP datagrams".into());
+        settle(&open, Some(report.idle.p50_ms)).await;
         match open("udp").await {
             Ok(pipe) if pipe.datagrams().is_some() => {
                 let udp = udp_test(pipe, options.seconds.min(UDP_MAX_SECONDS)).await;
@@ -375,10 +442,11 @@ pub async fn rates<O, F>(
 ) -> io::Result<((Rate, Latency), (Rate, Latency))>
 where
     O: Fn(&'static str) -> F,
-    F: std::future::Future<Output = io::Result<Pipe>>,
+    F: Future<Output = io::Result<Pipe>>,
 {
     options.validate()?;
     let down = measure_rate(&open, "down", options, &mut progress, "↓").await?;
+    settle(&open, None).await;
     let up = measure_rate(&open, "up", options, &mut progress, "↑").await?;
     Ok((down, up))
 }
@@ -395,39 +463,163 @@ impl Drop for Reap {
     }
 }
 
-/// One phase in one direction: `streams` streams moving data for `seconds` while another
-/// stream measures latency under that load.
+/// Runs all of `futures` at once; their results, in no order.
+async fn all<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let mut waiting: Vec<_> = futures.map(Box::pin).collect();
+    let mut done = Vec::with_capacity(waiting.len());
+    poll_fn(|cx| {
+        waiting.retain_mut(|f| match f.as_mut().poll(cx) {
+            Poll::Ready(result) => {
+                done.push(result);
+                false
+            }
+            Poll::Pending => true,
+        });
+        if waiting.is_empty() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    done
+}
+
+/// Waits until the data of the phase before has left the path, [`SETTLE`] at most: a round
+/// trip is back near `idle_ms` (not known: it no longer falls). What is still on its way would
+/// slow the next phase down, and the exit frees the streams that ended by then.
+async fn settle<O, F>(open: &O, idle_ms: Option<f64>)
+where
+    O: Fn(&'static str) -> F,
+    F: Future<Output = io::Result<Pipe>>,
+{
+    let until = Instant::now() + SETTLE;
+    let _ = timeout_at(until, async {
+        let mut before = f64::INFINITY;
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let Ok(pipe) = open("echo").await else {
+                continue;
+            };
+            let now = ping_loop(pipe, Instant::now() + Duration::from_millis(1)).await;
+            if now.received == 0 {
+                continue;
+            }
+            let calm = match idle_ms {
+                Some(idle) => now.p50_ms <= idle * 1.5 + 10.0,
+                None => now.p50_ms >= before * 0.8,
+            };
+            if calm {
+                return;
+            }
+            before = now.p50_ms;
+        }
+    })
+    .await;
+}
+
+/// Whether the exit counts what arrives (`upload`); one older than 1.5 ends the stream.
+async fn counts_uploads(pipe: io::Result<Pipe>) -> bool {
+    let Ok(pipe) = pipe else { return false };
+    let (mut tx, mut rx) = pipe.split();
+    tx.send(Bytes::from_static(&[0; 64])).await.is_ok()
+        && matches!(timeout(COUNT_WAIT, rx.recv()).await, Ok(Ok(Some(_))))
+}
+
+/// Moves data on one stream until it is dropped, adding what got through to `moved`.
+async fn pump(pipe: Pipe, command: &'static str, moved: Arc<AtomicU64>) {
+    let (mut tx, mut rx) = pipe.split();
+    let send = async {
+        let chunk = payload();
+        while tx.send(chunk.clone()).await.is_ok() {
+            if command == "up" {
+                moved.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+        }
+    };
+    match command {
+        "down" => {
+            while let Ok(Some(chunk)) = rx.recv().await {
+                moved.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+        }
+        "up" => send.await,
+        _ => {
+            let count = async {
+                let (mut inbox, mut last) = (BytesMut::new(), 0u64);
+                while let Ok(Some(chunk)) = rx.recv().await {
+                    inbox.extend_from_slice(&chunk);
+                    while inbox.len() >= 8 {
+                        let total = u64::from_be_bytes(inbox.split_to(8)[..].try_into().unwrap());
+                        moved.fetch_add(total.saturating_sub(last), Ordering::Relaxed);
+                        last = last.max(total);
+                    }
+                }
+            };
+            tokio::join!(send, count);
+        }
+    }
+}
+
+/// The best rate over any stretch of at least `over` in `readings` (when, bytes so far).
+fn best_stretch(readings: &[(Instant, u64)], over: Duration) -> f64 {
+    let mut best = 0.0;
+    let mut end = 0;
+    for (from, before) in readings {
+        while end < readings.len() && readings[end].0.duration_since(*from) < over {
+            end += 1;
+        }
+        let Some((to, after)) = readings.get(end) else {
+            break;
+        };
+        best = f64::max(best, mbps(after - before, to.duration_since(*from)));
+    }
+    best
+}
+
+/// One phase in one direction (`down` or `up`): `streams` streams moving data for `seconds`
+/// while another stream measures latency under that load.
 async fn measure_rate<O, F>(
     open: &O,
-    command: &'static str,
+    direction: &'static str,
     options: Options,
     progress: &mut impl FnMut(String),
     arrow: &str,
 ) -> io::Result<(Rate, Latency)>
 where
     O: Fn(&'static str) -> F,
-    F: std::future::Future<Output = io::Result<Pipe>>,
+    F: Future<Output = io::Result<Pipe>>,
 {
+    // First, while the exit surely has room for it.
+    let echo = open("echo").await?;
+    let command = if direction == "up" && counts_uploads(open("upload").await).await {
+        "upload"
+    } else {
+        direction
+    };
+    // All at once: without mux each one is a connection with its handshake. One that cannot be
+    // opened is missed little among many.
+    let (mut pipes, mut refused) = (Vec::new(), None);
+    for opened in all((0..options.streams).map(|_| open(command))).await {
+        match opened {
+            Ok(pipe) => pipes.push(pipe),
+            Err(e) => refused = Some(e),
+        }
+    }
+    if let (true, Some(e)) = (pipes.is_empty(), refused) {
+        return Err(e);
+    }
+
+    // The clock starts now that everything is open.
     let moved = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
-    let end = start + Duration::from_secs(options.seconds);
-    let mut tasks = Vec::new();
-    for _ in 0..options.streams {
-        let (mut pipe, moved) = (open(command).await?, moved.clone());
-        tasks.push(tokio::spawn(async move {
-            if command == "down" {
-                while let Ok(Some(chunk)) = pipe.recv().await {
-                    moved.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                }
-            } else {
-                let chunk = payload();
-                while pipe.send(chunk.clone()).await.is_ok() {
-                    moved.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                }
-            }
-        }));
-    }
-    let prober = tokio::spawn(ping_loop(open("echo").await?, end));
+    let length = Duration::from_secs(options.seconds);
+    let end = start + length;
+    let mut tasks: Vec<_> = pipes
+        .into_iter()
+        .map(|pipe| tokio::spawn(pump(pipe, command, moved.clone())))
+        .collect();
+    let prober = tokio::spawn(ping_loop(echo, end));
     let _reap = Reap(
         tasks
             .iter()
@@ -436,44 +628,39 @@ where
             .collect(),
     );
 
-    // The first part of a transfer is slow start and window growth; it is not counted.
-    let warm = start + Duration::from_secs_f64((options.seconds as f64 * 0.25).min(1.0));
-    let mut readings = vec![0u64];
-    let mut at_warm = None;
+    // The first part of a transfer is slow start and window growth, and buffers that fill at
+    // once: it is not looked at.
+    let warm = start + (length / 4).min(Duration::from_secs(1));
+    let mut readings = vec![(start, 0u64)];
     let mut tick = interval(SAMPLE_EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tick.tick().await;
     loop {
         tick.tick().await;
         let (now, bytes) = (Instant::now(), moved.load(Ordering::Relaxed));
-        readings.push(bytes);
-        if at_warm.is_none() && now >= warm {
-            at_warm = Some((now, bytes));
-        }
+        readings.push((now, bytes));
         let n = readings.len();
         if n > 4 && (n - 1) % 2 == 0 {
-            let recent = mbps(bytes - readings[n - 5], SAMPLE_EVERY * 4);
+            let (at, before) = readings[n - 5];
+            let recent = mbps(bytes - before, now.duration_since(at));
             progress(format!("{arrow} {recent:.0} Mbit/s"));
         }
         if now >= end {
             break;
         }
     }
-    for task in &tasks {
+    for task in tasks.drain(..) {
         task.abort();
     }
-    let bytes = moved.load(Ordering::Relaxed);
-    let (warm_at, warm_bytes) = at_warm.unwrap_or((start, 0));
-    let average = mbps(bytes - warm_bytes, Instant::now().duration_since(warm_at));
-    let peak = readings
-        .windows(5)
-        .map(|w| mbps(w[4] - w[0], SAMPLE_EVERY * 4))
-        .fold(average, f64::max);
+    let bytes = readings.last().map_or(0, |r| r.1);
+    readings.retain(|(at, _)| *at >= warm);
+    let speed = best_stretch(&readings, SUSTAINED.min(length / 2));
+    let peak = best_stretch(&readings, Duration::from_secs(1).min(length / 2));
     let latency = prober.await.unwrap_or_default();
     Ok((
         Rate {
-            mbps: average,
-            peak_mbps: peak,
+            mbps: speed,
+            peak_mbps: peak.max(speed),
             bytes,
         },
         latency,
@@ -482,7 +669,8 @@ where
 
 /// Sends a small numbered message every [`PING_EVERY`] until `until`, waiting for each
 /// echo; the messages that never come back count as lost.
-async fn ping_loop(mut pipe: Pipe, until: Instant) -> Latency {
+async fn ping_loop(pipe: Pipe, until: Instant) -> Latency {
+    let (mut tx, mut rx) = pipe.split();
     let (mut rtts, mut sent, mut seq) = (Vec::new(), 0u32, 0u64);
     let mut inbox = BytesMut::new();
     let mut next = Instant::now();
@@ -491,7 +679,7 @@ async fn ping_loop(mut pipe: Pipe, until: Instant) -> Latency {
         next += PING_EVERY;
         let started = Instant::now();
         sent += 1;
-        if pipe
+        if tx
             .send(Bytes::copy_from_slice(&seq.to_be_bytes()))
             .await
             .is_err()
@@ -507,7 +695,7 @@ async fn ping_loop(mut pipe: Pipe, until: Instant) -> Latency {
                         return true;
                     }
                 }
-                match pipe.recv().await {
+                match rx.recv().await {
                     Ok(Some(chunk)) => inbox.extend_from_slice(&chunk),
                     _ => return false,
                 }
@@ -580,6 +768,7 @@ pub(crate) mod tests {
             stream_window: 256 * 1024,
             max_streams: 64,
             keepalive: Duration::from_secs(30),
+            idle_timeout: None,
             coalesce: true,
             datagram_buffer: 256 * 1024,
             datagram_queue: 128,
@@ -631,7 +820,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(report.download.mbps > 1.0, "{report:?}");
         assert!(report.upload.mbps > 1.0, "{report:?}");
-        assert!(report.download.peak_mbps >= report.download.mbps * 0.9);
+        assert!(report.download.peak_mbps >= report.download.mbps);
         assert!(report.download.bytes > 0 && report.upload.bytes > 0);
         // A message every 100 ms for 2 s, all answered on an in-memory link.
         assert!(
@@ -660,6 +849,82 @@ pub(crate) mod tests {
         // The report survives the trip the control socket gives it.
         let text = toml::to_string(&report).unwrap();
         assert_eq!(toml::from_str::<Report>(&text).unwrap(), report);
+    }
+
+    /// An exit older than 1.5 does not know `upload`: what was sent is counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_old_exit_still_gets_an_upload_measured() {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let client = Arc::new(MuxSession::new(a, Side::Client, config()));
+        let server = MuxSession::new(b, Side::Server, config());
+        tokio::spawn(async move {
+            while let Some((stream, syn)) = server.accept().await {
+                let open = Open::decode(&syn).unwrap();
+                tokio::spawn(async move {
+                    if open.target != "upload" {
+                        let pipe = Pipe::Stream(SessionStream::from(stream));
+                        let _ = serve(pipe, &open.target).await;
+                    }
+                });
+            }
+        });
+        let options = Options {
+            seconds: 1,
+            streams: 4,
+            udp: false,
+        };
+        let report = run(opener(client), options, |_| {}).await.unwrap();
+        assert!(report.upload.mbps > 1.0, "{report:?}");
+    }
+
+    /// Streams that take their time to open, and one that does not open at all, neither
+    /// shorten the test nor end it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn opening_the_streams_is_not_part_of_the_measurement() {
+        let open = opener(tunnel());
+        let opened = std::sync::atomic::AtomicUsize::new(0);
+        let slow = |command: &'static str| {
+            let (pipe, n) = (open(command), opened.fetch_add(1, Ordering::Relaxed));
+            async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if n == 5 {
+                    return Err(io::Error::other("refused"));
+                }
+                pipe.await
+            }
+        };
+        let options = Options {
+            seconds: 1,
+            streams: 16,
+            udp: false,
+        };
+        let begun = Instant::now();
+        let ((down, latency), (up, _)) = rates(slow, options, |_| {}).await.unwrap();
+        assert!(down.mbps > 1.0 && up.mbps > 1.0, "{down:?} {up:?}");
+        assert!(latency.received > 3, "{latency:?}");
+        // One after the other the 32 streams alone would take 9.6 s.
+        assert!(begun.elapsed() < Duration::from_secs(9));
+    }
+
+    #[test]
+    fn the_speed_is_the_best_stretch() {
+        let start = Instant::now();
+        // Mbit/s in each quarter second: slow start, a steady 100 with a dip, and a burst.
+        let rates = [10, 40, 100, 100, 100, 20, 100, 100, 100, 100, 180, 100];
+        let mut bytes = 0;
+        let mut readings = vec![(start, 0)];
+        for (i, rate) in rates.iter().enumerate() {
+            bytes += rate * 1_000_000 / 8 / 4;
+            readings.push((start + SAMPLE_EVERY * (i as u32 + 1), bytes));
+        }
+        // The last second: 100, 100, 180, 100.
+        assert_eq!(best_stretch(&readings, Duration::from_secs(1)), 120.0);
+        assert_eq!(best_stretch(&readings, SAMPLE_EVERY), 180.0);
+        // Longer than there are readings: nothing to say.
+        assert_eq!(best_stretch(&readings, Duration::from_secs(9)), 0.0);
+        // A late reading is divided by the time it really took.
+        let late = [(start, 0), (start + Duration::from_secs(2), 25_000_000)];
+        assert_eq!(best_stretch(&late, Duration::from_secs(1)), 100.0);
     }
 
     #[tokio::test]

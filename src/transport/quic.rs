@@ -219,11 +219,11 @@ impl QuicSettings {
             .max_concurrent_bidi_streams(VarInt::from_u32(mux.max_streams as u32))
             .max_concurrent_uni_streams(VarInt::from_u32(MAX_UNI_STREAMS))
             .stream_receive_window(VarInt::from_u32(mux.stream_window as u32))
-            // As with kmux, a peer silent for two ping intervals is dead. Pings go out
+            // As with kmux, a peer silent past `mux.idle_timeout` is dead. Pings go out
             // more often than kmux's: UDP NAT mappings often expire after 30 s.
             .keep_alive_interval(Some(mux.ping_interval / 3))
             .max_idle_timeout(Some(
-                IdleTimeout::try_from(mux.ping_interval * 2).map_err(io::Error::other)?,
+                IdleTimeout::try_from(mux.idle_timeout).map_err(io::Error::other)?,
             ))
             .datagram_receive_buffer_size(Some(mux.datagram_buffer))
             .datagram_send_buffer_size(mux.datagram_buffer);

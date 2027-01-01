@@ -139,6 +139,9 @@ export let tunnels: Tunnel[] = [
 export const setTunnels = (list: Tunnel[]) => (tunnels = list);
 export const tunnelOf = (name: string) => tunnels.find((x) => x.req.name === name);
 export const meta: Record<string, TunnelMeta> = {};
+/** Each backup tunnel's main one. */
+export const backups: Record<string, string> = {};
+export const backupFor = (main: string) => Object.keys(backups).find((name) => backups[name] === main);
 
 /** Quiet before dawn, busy in the evening, by the visitor's clock. */
 function hourly(ts: number): number {
@@ -194,8 +197,10 @@ export function specOf(x: Tunnel, role: "entry" | "exit"): Spec {
     spoof: r.spoof?.[role],
     encryption: r.encryption,
     quic_obfs: r.quic_obfs,
+    auto_transports: r.auto_transports,
     max_conns_per_ip: r.max_conns_per_ip,
     udp_max_flows: r.udp_max_flows,
+    sockopt: role === "entry" ? r.entry_sockopt : r.exit_sockopt,
     proxy_protocol: r.proxy_protocol,
     forwards: r.forwards,
   };
@@ -218,6 +223,8 @@ function tunnelInfo(x: Tunnel, role: "entry" | "exit", ts: number): TunnelInfo {
     listen: spec.listen ?? null,
     remote: spec.remote ?? null,
     fallback_remotes: spec.fallback_remotes,
+    auto_transports: spec.auto_transports,
+    multi: spec.multi,
     separate_download: spec.separate_download,
     download_listen: spec.download_listen ?? null,
     download_remote: spec.download_remote ?? null,

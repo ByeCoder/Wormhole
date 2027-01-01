@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ApiError, api, isPrivatePath } from "./api";
 import type { DnsResolverInfo, ServerInfo, TransportShare } from "./api";
-import { pairTunnels, rateParts } from "./derive";
+import { pairTunnels, rateParts, withBackups } from "./derive";
 import type { Tunnel, TunnelState } from "./derive";
 import { useApp } from "./store";
 import { Chart } from "./Chart";
@@ -86,18 +86,19 @@ function RenameDialog({ tunnel, onClose, onSaved }: { tunnel: Tunnel; onClose: (
 }
 import { Checklist, opError, useOp } from "./ops";
 import { RouteScene } from "./RouteScene";
+import { DirectDownload } from "./DirectDownload";
 import { SpeedTest } from "./SpeedTest";
 import { BenchPanel, isV6 } from "./Benchmark";
 import type { BenchChoice } from "./Benchmark";
 import { useNetworks } from "./Networks";
 import { linkWithAddress } from "./GreChoice";
+import { AddBackup, BackupCard } from "./Backup";
 import { AutoRestartBlock } from "./AutoRestart";
 import { Wizard } from "./Wizard";
 import { TunnelEdit } from "./TunnelEdit";
 import { transportLabel } from "./transport";
 import { ResetUsage, UsagePanel, useUsage, volume } from "./Usage";
 import { causeOf } from "./cause";
-import { DirectDownloadCard } from "./SeparateDownload";
 
 const stateKey = { up: "st.up", down: "st.down", off: "st.off" } as const;
 
@@ -461,14 +462,23 @@ function DnsResolverTable({ resolvers }: { resolvers: DnsResolverInfo[] }) {
 
 function TunnelPage({
   tunnel,
+  tunnels,
   servers,
+  onOpen,
+  onAddBackup,
+  onChanged,
   onBack,
   onAct,
   onEdit,
   onRename,
 }: {
   tunnel: Tunnel;
+  /** All of them: its backup, or the one it is the backup of, is among them. */
+  tunnels: Tunnel[];
   servers: ServerInfo[];
+  onOpen: (name: string) => void;
+  onAddBackup: () => void;
+  onChanged: () => void;
   onBack: () => void;
   onAct: (a: Action) => void;
   /** With a benchmark's choice, the edit page opens with it filled in. */
@@ -546,6 +556,7 @@ function TunnelPage({
               <span className={`tag ${tunnel.via ? "via" : ""}`} dir="ltr" title={tunnel.via ? t(tunnel.transport === "multi" ? "td.multiNow" : "td.autoNow", { via: tunnel.via.replace(/tcpmux/g, "tcp") }) : undefined}>
                 {transportLabel(tunnel.transport, tunnel.via)}
               </span>
+              {tunnel.backupOf && <span className="tag">{t("bs.tag")}</span>}
               <span className="tag">{tunnel.profile}</span>
               {mode && <span className="tag">{t(`td.mode.${mode}`)}</span>}
               {tunnel.separateDownload && <span className="tag via">{t("sep.badge")}</span>}
@@ -666,6 +677,7 @@ function TunnelPage({
           ["overview", t("td.tab.overview")],
           ["usage", t("td.tab.usage")],
           ["tools", t("td.tab.tools")],
+          ["direct", t("dd.title")],
           ["schedule", t("td.tab.schedule")],
         ]}
       />
@@ -694,6 +706,8 @@ function TunnelPage({
             <HealthBlock tunnel={tunnel} />
           </Card>
         )}
+
+        <BackupCard tunnel={tunnel} tunnels={tunnels} servers={servers} onOpen={onOpen} onAdd={onAddBackup} onChanged={onChanged} />
   
         {(status ?? tunnel.exit?.tunnel.status)?.peer.by_transport?.length ? (
           <Card title={t("td.shares")} sub={t("td.sharesSub")} flush>
@@ -758,17 +772,12 @@ function TunnelPage({
             </div>
           </Card>
         </div>
-        {tunnel.directDownload && tunnel.paired && <DirectDownloadCard tunnel={tunnel} servers={servers} />}
       </div>
 
       <div className="tab-panel" role="tabpanel" id="td-panel-tools" aria-labelledby="td-tab-tools" hidden={tab !== "tools"}>
         <Card title={t("sp.title")} sub={t("sp.sub")}>
           <SpeedTest tunnel={tunnel} />
         </Card>
-
-        {!tunnel.directDownload && tunnel.paired && forwards.some((f) => f.protocol !== "udp") && (
-          <DirectDownloadCard tunnel={tunnel} servers={servers} />
-        )}
 
         {tunnel.paired && tunnel.entry && tunnel.exit && (
           <Card title={t("bench.title")} sub={t("bench.sub")}>
@@ -787,6 +796,12 @@ function TunnelPage({
             />
           </Card>
         )}
+      </div>
+
+      <div className="tab-panel" role="tabpanel" id="td-panel-direct" aria-labelledby="td-tab-direct" hidden={tab !== "direct"}>
+        <Card title={t("dd.title")} sub={t("dd.sub")}>
+          {tab === "direct" && <DirectDownload tunnel={tunnel} />}
+        </Card>
       </div>
 
       <div className="tab-panel" role="tabpanel" id="td-panel-usage" aria-labelledby="td-tab-usage" hidden={tab !== "usage"}>
@@ -810,7 +825,7 @@ function TunnelPage({
   );
 }
 
-type TunnelTab = "overview" | "usage" | "tools" | "schedule";
+type TunnelTab = "overview" | "usage" | "tools" | "direct" | "schedule";
 
 type Filter = "all" | TunnelState;
 
@@ -834,21 +849,26 @@ export function TunnelsPage({
   const online = servers.filter((s) => s.online);
   const [wizard, setWizard] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
+  // The tunnel a backup server is being added to.
+  const [backing, setBacking] = useState<string | null>(null);
   // The order being arranged, while the page is in its Arrange mode; a saved one is shown
   // until the next reading of the servers has it too.
   const [order, setOrder] = useState<string[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<string[] | null>(null);
-  const keyed = paired.map((x) => ({ ...x, id: x.name }));
+  // A backup is not arranged by itself: it goes with its tunnel.
+  const mains = paired.filter((x) => !x.backupOf);
+  const keyed = mains.map((x) => ({ ...x, id: x.name }));
   const byName = new Map(keyed.map((x) => [x.name, x]));
-  const tunnels = saved ? arranged(saved, keyed).map((n) => byName.get(n)!) : paired;
+  const inOrder = saved ? arranged(saved, keyed).map((n) => byName.get(n)!) : mains;
+  const tunnels = withBackups(inOrder, paired);
   useEffect(() => {
-    if (saved && arranged(saved, keyed).join() === paired.map((x) => x.name).join()) setSaved(null);
+    if (saved && arranged(saved, keyed).join() === mains.map((x) => x.name).join()) setSaved(null);
   }, [servers, saved]); // eslint-disable-line react-hooks/exhaustive-deps
   const saveOrder = async () => {
     if (!order) return;
     const names = arranged(order, keyed);
-    if (names.join() === tunnels.map((x) => x.name).join()) {
+    if (names.join() === inOrder.map((x) => x.name).join()) {
       setOrder(null);
       return;
     }
@@ -864,7 +884,7 @@ export function TunnelsPage({
     setSaving(false);
     onChanged();
   };
-  const arrangeItems = tunnels.map(
+  const arrangeItems = inOrder.map(
     (x): ArrangeItem => ({
       id: x.name,
       name: x.title,
@@ -912,14 +932,26 @@ export function TunnelsPage({
           .includes(q)),
   );
 
+  const actBackup = act && tunnels.find((x) => x.backupOf === act.name);
+  const backingTunnel = tunnels.find((x) => x.name === backing && x.paired);
   const dialogs = (
     <>
+      {backingTunnel && (
+        <AddBackup
+          tunnel={backingTunnel}
+          servers={servers}
+          onClose={(done) => {
+            setBacking(null);
+            if (done) onChanged();
+          }}
+        />
+      )}
       {act && (
         <RunDialog
           names={new Map(servers.map((x) => [x.id, x.name]))}
           key={`${act.name}-${act.action}`}
           title={t(act.action === "delete" ? "tun.deleteTitle" : act.action === "rotate" ? "tun.rotateTitle" : `tun.${act.action}`, { name: act.name })}
-          text={act.action === "delete" ? t("tun.deleteText") : act.action === "rotate" ? t("tun.rotateText") : t(`tun.${act.action}Text`, { name: act.name })}
+          text={act.action === "delete" ? [t("tun.deleteText"), actBackup && t("bs.deleteToo", { name: actBackup.name, server: actBackup.entry?.server.name ?? "" })].filter(Boolean).join(" ") : act.action === "rotate" ? t("tun.rotateText") : t(`tun.${act.action}Text`, { name: act.name })}
           danger={act.action === "delete"}
           confirm={act.action === "delete" ? act.name : undefined}
           autoClose={act.action === "delete"}
@@ -953,6 +985,8 @@ export function TunnelsPage({
                 dns_domain: a.dns_domain ?? b.dns_domain,
                 dns_resolvers: dialer.dns_resolvers,
                 dns_duplicate: dialer.dns_duplicate,
+                dns_balance: dialer.dns?.balance ?? dialer.dns_balance,
+                dns_base64: dialer.dns?.base64 ?? dialer.dns_base64,
                 mux: a.mux ?? b.mux,
                 kcp: a.kcp ?? b.kcp,
                 spoof: a.spoof || b.spoof ? { entry: a.spoof ?? {}, exit: b.spoof ?? {} } : undefined,
@@ -960,9 +994,17 @@ export function TunnelsPage({
                 tls_key: acceptor.tls_key,
                 encryption: a.encryption ?? b.encryption,
                 quic_obfs: a.quic_obfs ?? b.quic_obfs,
+                auto_transports: a.auto_transports ?? b.auto_transports,
                 max_conns_per_ip: a.max_conns_per_ip,
                 udp_max_flows: a.udp_max_flows,
+                entry_sockopt: a.sockopt,
+                exit_sockopt: b.sockopt,
                 proxy_protocol: a.proxy_protocol,
+                separate_download: a.separate_download ?? b.separate_download,
+                download_listen: acceptor.download_listen,
+                download_dial: dialer.download_remote,
+                download_transport: a.download_transport ?? b.download_transport,
+                direct_download: a.direct_download ?? b.direct_download,
                 forwards: a.forwards,
                 rotate: true,
               });
@@ -1021,6 +1063,10 @@ export function TunnelsPage({
           key={openTunnel.name}
           tunnel={openTunnel}
           onBack={() => setOpen(null)}
+          tunnels={tunnels}
+          onOpen={setOpen}
+          onAddBackup={() => setBacking(openTunnel.name)}
+          onChanged={onChanged}
           servers={servers}
           onAct={(a) => setAct({ name: openTunnel.name, action: a })}
           onEdit={(choice) => {
@@ -1064,8 +1110,8 @@ export function TunnelsPage({
               <input type="search" placeholder={t("tl.search")} aria-label={t("tl.search")} value={query} onChange={(e) => setQuery(e.target.value)} />
             </label>
             <div className="grow" />
-            {loaded && tunnels.length > 1 && (
-              <button className="btn btn-ghost btn-sm" type="button" onClick={() => setOrder(tunnels.map((x) => x.name))}>
+            {loaded && mains.length > 1 && (
+              <button className="btn btn-ghost btn-sm" type="button" onClick={() => setOrder(inOrder.map((x) => x.name))}>
                 <Icon name="arrange" size={18} />
                 {t("arr.start")}
               </button>
@@ -1135,7 +1181,7 @@ export function TunnelsPage({
                   const r = rateParts(x.rate);
                   const mode = x.entry?.tunnel.mode ?? x.exit?.tunnel.mode ?? "";
                   return (
-                    <tr key={x.name} className={`clickable st-${x.state}`} onClick={() => setOpen(x.name)}>
+                    <tr key={x.name} className={`clickable st-${x.state} ${x.backupOf ? "is-backup" : ""}`} onClick={() => setOpen(x.name)}>
                       <td>
                         <div className="t-cell">
                           <span className={`t-mark ${x.state}`} aria-hidden="true" />
@@ -1143,6 +1189,11 @@ export function TunnelsPage({
                             <button className={`linklike t-name ${x.label ? "is-label" : ""}`} type="button" dir="auto" onClick={() => setOpen(x.name)}>
                               {x.title}
                             </button>
+                            {x.backupOf && (
+                              <span className="t-backup" title={t("bs.rowOf", { name: tunnels.find((m) => m.name === x.backupOf)?.title ?? x.backupOf })}>
+                                {t("bs.tag")}
+                              </span>
+                            )}
                             {x.label && (
                               <span className="t-sys mono" dir="ltr">
                                 {x.name}

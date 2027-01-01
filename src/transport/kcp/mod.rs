@@ -183,19 +183,28 @@ impl std::fmt::Debug for DnsPath {
     }
 }
 
-/// The forged addresses a `spoof` carrier needs.
+/// The forged addresses, ports and directional carrier protocols a `spoof` carrier needs.
 #[derive(Clone, Debug)]
 pub struct SpoofParams {
-    /// This side's forged source addresses, used round-robin (at least one).
-    pub sources: Vec<Ipv4Addr>,
-    /// The source the peer's packets are expected from, a receive filter only (crypto is
-    /// the real gate). `None`: accept any source.
-    pub peer: Option<Ipv4Addr>,
+    /// This side's forged source address pool, cycled round-robin.
+    pub sources: Option<Arc<crate::transport::paqet::ip_list::IpPool>>,
+    /// Optional receive filter for the peer's forged source address(es).
+    pub peer: Option<Arc<crate::transport::paqet::ip_list::IpPool>>,
     /// The peer's real address, where replies go (the accepting side; the dialing side
     /// learns it from the dialed address).
     pub peer_real: Option<Ipv4Addr>,
-    /// The forged TCP source port; `None`: the tunnel's real port.
+    /// Forged TCP/UDP source port; `None`: the receive port.
     pub port: Option<u16>,
+    /// Dialing side: local receive port; `None`: `remote`'s port.
+    pub recv_port: Option<u16>,
+    /// Listening side: peer's receive port; `None`: `listen`'s port.
+    pub peer_port: Option<u16>,
+    /// Outgoing carrier protocol.
+    pub send_proto: crate::transport::paqet::packet::SpoofProto,
+    /// Incoming carrier protocol.
+    pub recv_proto: crate::transport::paqet::packet::SpoofProto,
+    /// Deferred parse error if `SpoofParams` was built from an unvalidated config.
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -289,11 +298,24 @@ impl KcpParams {
 
 impl SpoofParams {
     fn from_config(c: &SpoofConfig) -> Self {
+        let (sources, err1) = match c.source_pool() {
+            Ok(pool) => (Some(Arc::new(pool)), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let (peer, err2) = match c.peer_spoof_pool() {
+            Ok(pool) => (pool.map(Arc::new), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
         Self {
-            sources: c.sources(),
-            peer: c.peer_spoof_ip,
+            sources,
+            peer,
             peer_real: c.peer_ip,
             port: c.port,
+            recv_port: c.recv_port,
+            peer_port: c.peer_port,
+            send_proto: c.effective_send_protocol(),
+            recv_proto: c.effective_recv_protocol(),
+            error: err1.or(err2),
         }
     }
 }
@@ -1494,10 +1516,99 @@ impl Driver {
     }
 }
 
-/// Dials a new KCP connection each time, from a fresh socket (a random source port).
+/// Shared receive demultiplexer for a `spoof` dialer: all `mux.connections` KCP sessions
+/// share one `SpoofSocket` on `recv_port` and receive packets routed by `conv` without
+/// `EADDRINUSE` port collisions or stealing sibling conversations' packets.
+struct SpoofDialMux {
+    socket: PacketSocket,
+    peer: SocketAddr,
+    conns: Arc<Mutex<HashMap<u32, mpsc::Sender<Bytes>>>>,
+    ended_tx: mpsc::UnboundedSender<ConnKey>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for SpoofDialMux {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl SpoofDialMux {
+    fn start(socket: PacketSocket, peer: SocketAddr, protection: Arc<Protection>) -> Arc<Self> {
+        let conns: Arc<Mutex<HashMap<u32, mpsc::Sender<Bytes>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (ended_tx, mut ended_rx) = mpsc::unbounded_channel::<ConnKey>();
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (sock_bg, conns_bg, alive_bg) = (socket.clone(), conns.clone(), alive.clone());
+        let paqet = sock_bg.is_paqet();
+        let path = Path::new(Leg::Link, peer);
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65_536];
+            let mut invalid = 0u32;
+            loop {
+                tokio::select! {
+                    res = sock_bg.recv(&mut buf) => {
+                        let n = match res {
+                            Ok(n) => n,
+                            Err(e) if is_icmp_error(&e) => continue,
+                            Err(e) => {
+                                debug!(error = %e, "spoof dialer socket stopped");
+                                alive_bg.store(false, Ordering::Relaxed);
+                                conns_bg.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                                return;
+                            }
+                        };
+                        if paqet {
+                            wire::meter().received_tcp(path, n);
+                        } else {
+                            wire::meter().received(path, n);
+                        }
+                        let Some(plain) = protection.open(&mut buf[..n]) else {
+                            invalid += 1;
+                            if invalid % 32 == 0 {
+                                tokio::task::yield_now().await;
+                            }
+                            continue;
+                        };
+                        if let Some(conv) = conv_of(plain) {
+                            let mut map = conns_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(tx) = map.get(&conv) {
+                                if let Err(mpsc::error::TrySendError::Closed(_)) =
+                                    tx.try_send(Bytes::copy_from_slice(plain))
+                                {
+                                    map.remove(&conv);
+                                }
+                            }
+                        }
+                    }
+                    Some((_, conv)) = ended_rx.recv() => {
+                        conns_bg.lock().unwrap_or_else(|e| e.into_inner()).remove(&conv);
+                    }
+                }
+            }
+        });
+        Arc::new(Self {
+            socket,
+            peer,
+            conns,
+            ended_tx,
+            alive,
+            task,
+        })
+    }
+
+    fn is_alive(&self, peer: SocketAddr) -> bool {
+        self.alive.load(Ordering::Relaxed) && self.peer == peer
+    }
+}
+
+/// Dials a new KCP connection each time, from a fresh socket (a random source port), or
+/// for `spoof` over a single shared raw carrier demultiplexed by `conv`.
 pub struct KcpDialer {
     remote: String,
     settings: ConnSettings,
+    spoof_mux: tokio::sync::Mutex<Option<Arc<SpoofDialMux>>>,
 }
 
 /// Runs `open` on Tokio's blocking pool: opening a Paqet socket may run `iptables` (its
@@ -1515,6 +1626,7 @@ impl KcpDialer {
         Self {
             remote: remote.to_string(),
             settings: ConnSettings::new(params, tuning),
+            spoof_mux: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -1542,9 +1654,10 @@ impl KcpDialer {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "remote did not resolve"))?
         };
         let (buffer, dscp) = (self.settings.socket_buffer, self.settings.dscp);
-        let socket = if let Some(spoof) = self.settings.spoof.clone() {
-            off_runtime(move || PacketSocket::spoof_dial(peer, buffer, dscp, spoof)).await?
-        } else if self.settings.carrier == CarrierKind::Icmp {
+        if let Some(spoof) = self.settings.spoof.clone() {
+            return self.dial_spoof(peer, buffer, dscp, spoof).await;
+        }
+        let socket = if self.settings.carrier == CarrierKind::Icmp {
             off_runtime(move || PacketSocket::icmp_dial(peer, buffer, dscp)).await?
         } else if self.settings.carrier == CarrierKind::Paqet {
             off_runtime(move || PacketSocket::paqet_dial(peer, buffer, dscp)).await?
@@ -1554,6 +1667,62 @@ impl KcpDialer {
             PacketSocket::udp_connect(peer, buffer, dscp).await?
         };
         self.start(socket, peer)
+    }
+
+    async fn dial_spoof(
+        &self,
+        peer: SocketAddr,
+        buffer: usize,
+        dscp: Option<u8>,
+        spoof: SpoofParams,
+    ) -> io::Result<KcpStream> {
+        let mux = {
+            let mut guard = self.spoof_mux.lock().await;
+            if let Some(existing) = guard.as_ref().filter(|m| m.is_alive(peer)) {
+                existing.clone()
+            } else {
+                let socket =
+                    off_runtime(move || PacketSocket::spoof_dial(peer, buffer, dscp, spoof))
+                        .await?;
+                let actual_peer = socket.peer_addr().unwrap_or(peer);
+                let created =
+                    SpoofDialMux::start(socket, actual_peer, self.settings.protection.clone());
+                *guard = Some(created.clone());
+                created
+            }
+        };
+        let conv = loop {
+            let candidate = Nonces::new()?.next_u32();
+            let map = mux.conns.lock().unwrap_or_else(|e| e.into_inner());
+            if !map.contains_key(&candidate) {
+                break candidate;
+            }
+        };
+        let (tx, rx) = mpsc::channel(CONN_QUEUE);
+        mux.conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(conv, tx);
+        let key = (mux.peer, conv);
+        let (stream, driver) = match Driver::start(
+            conv,
+            mux.socket.clone(),
+            None,
+            Inbound::Listener(rx),
+            &self.settings,
+            Some((mux.ended_tx.clone(), key)),
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                mux.conns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&conv);
+                return Err(e);
+            }
+        };
+        tokio::spawn(driver.run(true));
+        Ok(stream)
     }
 
     /// Starts a connection over `socket`, whose peer is `peer` (for the status).

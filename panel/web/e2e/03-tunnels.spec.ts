@@ -1,3 +1,4 @@
+import AxeBuilder from "@axe-core/playwright";
 import net from "node:net";
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
@@ -140,6 +141,53 @@ test("the wizard asks for UDP clients per port only when the tunnel forwards UDP
   await page.keyboard.press("Escape");
 });
 
+for (const transport of ["smart", "kcp", "quic"]) test(`a ${transport} tunnel takes several addresses and keeps the order they are put in`, async ({ page }) => {
+  await signIn(page);
+  await goTo(page, "tunnels");
+  await page.locator(".page-band .btn-primary").click();
+  await page.locator("#wz-name").fill(`${transport}-check`);
+  await page.locator(".pick-list").nth(0).locator("button").nth(0).click();
+  await page.locator(".pick-list").nth(1).locator("button").nth(1).click();
+  await next(page);
+  await page.getByRole("button", { name: transport, exact: true }).click();
+  await next(page);
+  await page.getByRole("button", { name: "Add a backup address" }).click();
+  const port = String(await freePort());
+  await page.locator("#wz-port").fill(port);
+  // The addresses only: a smart tunnel's transports are a list of the same kind, under More options.
+  const list = page.locator(".paths", { has: page.locator("#wz-path") });
+  const rows = () => list.locator(".arr-name > span:first-child").allInnerTexts();
+  // Whatever the panel guessed goes: the test puts its own in.
+  for (let left = (await rows()).length; left > 0; left--) {
+    await list.locator('[data-part="remove"]').first().click();
+    await expect.poll(async () => (await rows()).length).toBe(left - 1);
+  }
+  const add = async (addr: string) => {
+    await page.locator("#wz-path").fill(addr);
+    await page.locator("#wz-path").press("Enter");
+  };
+  await next(page);
+  await expect(page.locator(".wz-step, .wz-foot").getByText(/Address of/).first()).toBeVisible();
+  await add("203.0.113.5");
+  await add("203.0.113.5:3080");
+  await expect(page.getByText(/Not an IP or a domain/)).toBeVisible();
+  await add("[2001:db8::5]");
+  await add("example.com");
+  await expect.poll(rows).toEqual(["203.0.113.5", "2001:db8::5", "example.com"]);
+  // IPv6 first, with its button; the domain goes.
+  await page.getByRole("button", { name: "Move 2001:db8::5 up" }).click();
+  await page.getByRole("button", { name: "Remove example.com" }).click();
+  await expect.poll(rows).toEqual(["2001:db8::5", "203.0.113.5"]);
+  await next(page);
+  await page.locator("#wz-ports").fill("4433");
+  await next(page);
+  // The review: the listening side takes IPv6 too, the other one has both, in this order.
+  const review = page.locator(".review");
+  await expect(review).toContainText(`[::]:${port}`);
+  await expect(review).toContainText(`[2001:db8::5]:${port} → 203.0.113.5:${port}`);
+  await page.keyboard.press("Escape");
+});
+
 test.describe("the tunnel", () => {
   test.skip(process.platform === "win32", "the tunnels' status comes over a Unix socket");
 
@@ -234,6 +282,28 @@ test.describe("the tunnel", () => {
     await page.locator(".dialog").getByRole("button", { name: "Use its own name" }).click();
     await expect(head.locator(".td-name")).toHaveText("demo", { timeout: 10_000 });
     await expect(head.locator(".td-system")).toHaveCount(0);
+  });
+
+  test("makes a direct-download link and checks its path", async ({ page }) => {
+    await signIn(page);
+    await goTo(page, "tunnels");
+    await page.locator(".t-name").first().click();
+    await page.locator("#td-tab-direct").click();
+    // the inbound here is the test's echo server, which listens on 127.0.0.1 only
+    await page.locator("#dd-from").fill("127.0.0.1");
+    await page.locator("#dd-up").fill("entry.example.com");
+    const links = page.locator("#dd-links");
+    await links.fill("vless://7a4f6c1e-2f0b-4b39-9c56-0a1b2c3d4e5f@203.0.113.9:443?type=ws&security=tls");
+    await expect(page.locator(".dd .err")).toContainText("does not use XHTTP");
+    await links.fill(`vless://7a4f6c1e-2f0b-4b39-9c56-0a1b2c3d4e5f@203.0.113.9:${echoPort}?type=xhttp&security=reality&sni=www.example.com&pbk=KEY&path=%2Fup#user`);
+    const made = page.locator(".dd > .field .code");
+    await expect(made).toContainText("@entry.example.com:");
+    await expect(made).toContainText("downloadSettings");
+    await page.getByRole("button", { name: "Check the download path" }).click();
+    await expect(page.locator(".dd-check .bad")).toContainText("open only to the server itself");
+    await expect(page.locator(".dd-check .ok")).toContainText("reached the download address");
+    const { violations } = await new AxeBuilder({ page }).include(".dd").withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+    expect(violations.map((v) => `${v.id} ${v.nodes[0]?.target.join(" ")}`)).toEqual([]);
   });
 
   test("is stopped, started again and deleted, from its page", async ({ page }) => {

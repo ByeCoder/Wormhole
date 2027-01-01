@@ -403,6 +403,7 @@ async fn tunnel(name: &str, path: &Path, services: &dyn Services) -> TunnelInfo 
                 listen: None,
                 remote: None,
                 fallback_remotes: Vec::new(),
+                auto_transports: Vec::new(),
                 forwards: Vec::new(),
                 active: None,
                 status: None,
@@ -434,6 +435,7 @@ async fn tunnel(name: &str, path: &Path, services: &dyn Services) -> TunnelInfo 
         listen: config.tunnel.listen.clone(),
         remote: config.tunnel.remote.clone(),
         fallback_remotes: config.tunnel.fallback_remotes.clone(),
+        auto_transports: crate::manage::chosen_transports(&config),
         forwards: config
             .forward
             .iter()

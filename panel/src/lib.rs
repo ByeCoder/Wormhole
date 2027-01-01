@@ -26,6 +26,7 @@ pub mod pair;
 pub mod reverse;
 pub mod schedule;
 pub mod sign;
+pub mod standby;
 pub mod telegram;
 pub mod tunnel_meta;
 pub mod update;

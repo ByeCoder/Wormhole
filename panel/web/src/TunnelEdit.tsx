@@ -10,6 +10,7 @@ import { MuxFields, MuxToggle, SpreadToggle, muxFromSpec, muxSpecOf, muxToSpec }
 import { TlsChoice, emptyTls, isLetsEncrypt, tlsReady } from "./TlsChoice";
 import { EncryptionChoice, cipherOf, cipherReady } from "./EncryptionChoice";
 import { QuicObfs, obfsOf } from "./QuicObfs";
+import { SMART_NEW, SmartChoice, smartOf, tooOldForChoice } from "./SmartChoice";
 import { DnsResolvers, NO_DNS_PATH, dnsFields, dnsProblem, readDnsPath } from "./DnsResolvers";
 import type { DnsPath } from "./DnsResolvers";
 import { MultiPicker, membersReady, readMembers } from "./MultiPicker";
@@ -18,12 +19,13 @@ import { SpoofFields, emptySpoof, spoofFromPair, spoofToPair } from "./SpoofFiel
 import { PerIpLimit, perIpOf } from "./PerIpLimit";
 import { PortPresets } from "./PortPresets";
 import { UdpFlows, udpFlowsOf } from "./UdpFlows";
+import { SockoptFields, emptySockopt, hasSockopt, sockoptBad, sockoptFromSpecs, sockoptMoved, sockoptOf, sockoptSwapped } from "./SockoptFields";
 import { ProxyProtocol, proxyFromSpec, proxyOf } from "./ProxyProtocol";
 import type { ProxyChoice } from "./ProxyProtocol";
-import { GreChoice, linkWithAddress } from "./GreChoice";
+import { GreChoice, linkBetween, linkWithAddress } from "./GreChoice";
 import { useNetworks } from "./Networks";
-import { Paths, pathsOf } from "./Paths";
-import { DEFAULT_HANDSHAKE, DEFAULT_SNI, MUX_OPTIONAL, TRANSPORTS, hostPort, joinTransport, multiPorts, runsTransport, splitTransport, transportName } from "./transport";
+import { AddPath, Paths, onePathWhy, paqetPaths, pathsOf } from "./Paths";
+import { DEFAULT_HANDSHAKE, DEFAULT_SNI, MUX_OPTIONAL, SMART_CORE, TRANSPORTS, hostPort, joinTransport, multiPorts, runsTransport, smartPorts, splitTransport, transportName } from "./transport";
 import { WsModeChoice, readWsMode, wsModeField } from "./WsMode";
 import type { WsMode } from "./WsMode";
 import { PROFILES, addressesOf, hostOf, parsePorts, portOf } from "./Wizard";
@@ -43,6 +45,8 @@ function specOf(name: string, info: TunnelInfo): Spec {
     listen: info.listen ?? undefined,
     remote: info.remote ?? undefined,
     fallback_remotes: info.fallback_remotes,
+    auto_transports: info.auto_transports,
+    multi: info.multi,
     encryption: info.encryption || undefined,
     separate_download: info.separate_download,
     download_listen: info.download_listen ?? undefined,
@@ -55,7 +59,7 @@ function specOf(name: string, info: TunnelInfo): Spec {
 
 /** Editing a tunnel: everything about it on one page, no steps. */
 export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel; servers: ServerInfo[]; preset?: BenchChoice | null; onBack: () => void }) {
-  const { t } = useApp();
+  const { t, lang } = useApp();
   // The servers it is on now, and the ones it is to be on (another server moves that side there).
   const wasEntry = tunnel.entry?.server.id ?? "";
   const wasExit = tunnel.exit?.server.id ?? "";
@@ -89,8 +93,10 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
   const [listenHost, setListenHost] = useState("0.0.0.0");
   const [listenPort, setListenPort] = useState("");
   const [dialHost, setDialHost] = useState("");
-  // The addresses a smart tunnel tries after `dialHost`, in order.
+  // The addresses the tunnel tries after `dialHost`, in order; `listing`: they are asked for, so the one
+  // address is shown as a list too.
   const [others, setOthers] = useState<string[]>([]);
+  const [listing, setListing] = useState(false);
   const [wsPath, setWsPath] = useState("/");
   const [wsMode, setWsMode] = useState<WsMode>("websocket");
   const [wsHost, setWsHost] = useState("");
@@ -107,8 +113,12 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
   const [enc, setEnc] = useState("auto");
   const [encAck, setEncAck] = useState(false);
   const [obfs, setObfs] = useState(false);
+  // The transports of a smart tunnel. One that is smart already keeps what it has; one that becomes smart
+  // starts like a new one.
+  const [kinds, setKinds] = useState(SMART_CORE);
   const [perIp, setPerIp] = useState("");
   const [udpFlows, setUdpFlows] = useState("");
+  const [sockopt, setSockopt] = useState(emptySockopt());
   const [proxy, setProxy] = useState<ProxyChoice>("off");
   const [separate, setSeparate] = useState(emptySeparate());
   const [directDl, setDirectDl] = useState(false);
@@ -127,10 +137,15 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
 
   const serverName = (id: string) => servers.find((s) => s.id === id)?.name ?? id;
   const spoofOn = transport === "spoof";
+  const rawIp4 = transport === "paqet" || transport === "spoof" || transport === "icmp";
   const acceptor = mode === "reverse" ? entry : exit;
   const dialer = mode === "reverse" ? exit : entry;
   const parsed = useMemo(() => parsePorts(ports, protocol, target.trim() || "127.0.0.1"), [ports, protocol, target]);
   const isWs = has("ws") || has("wss");
+  const entryServer = servers.find((x) => x.id === entry);
+  const exitServer = servers.find((x) => x.id === exit);
+  const entryChoices = entryServer ? addressesOf(entryServer) : [];
+  const exitChoices = exitServer ? addressesOf(exitServer) : [];
   const choices = (() => {
     const s = servers.find((x) => x.id === acceptor);
     return s ? addressesOf(s) : [];
@@ -193,8 +208,10 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
         setSpoof(spoofFromPair({ entry: a.spoof ?? {}, exit: b.spoof ?? {} }));
         setEnc(a.encryption ?? "auto");
         setObfs(!!(a.quic_obfs ?? b.quic_obfs));
+        setKinds(split.transport === "auto" ? (a.auto_transports ?? b.auto_transports ?? SMART_CORE) : SMART_NEW);
         setPerIp(String(a.max_conns_per_ip ?? b.max_conns_per_ip ?? ""));
         setUdpFlows(String(a.udp_max_flows ?? b.udp_max_flows ?? ""));
+        setSockopt(sockoptFromSpecs(a.sockopt, b.sockopt));
         setProxy(proxyFromSpec(a.proxy_protocol ?? b.proxy_protocol));
         setSeparate(readSeparate(acc, dia));
         setDirectDl(!!(a.direct_download || b.direct_download));
@@ -233,6 +250,7 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
       setDialHost(choices[0] ?? "");
     }
     setNetId(id);
+    setListing(false);
   };
 
   // Another server for a side: the tunnel moves there (the other side follows it). The accepting
@@ -244,11 +262,13 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
     const next = side === "entry" ? { entry: id, exit } : { entry, exit: id };
     const nextAcceptor = mode === "reverse" ? next.entry : next.exit;
     if (nextAcceptor !== acceptor) refit(nextAcceptor);
+    setSockopt((o) => sockoptMoved(o, next.entry !== entry, next.exit !== exit));
     setEntry(next.entry);
     setExit(next.exit);
   };
   const swap = () => {
     refit(dialer);
+    setSockopt(sockoptSwapped);
     setEntry(exit);
     setExit(entry);
   };
@@ -267,8 +287,26 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
   // A side left on an offline server cannot be saved: it has to move.
   const stuck = away.filter((id) => id === entry || id === exit);
 
-  const smart = transport === "auto" && !netId && !mux.spread;
-  const paths = smart ? pathsOf(dialHost, others) : [dialHost];
+  const oldForChoice = tooOldForChoice(servers, [entry, exit]);
+  const smartKinds = oldForChoice.length ? SMART_CORE : kinds;
+  const onePath = onePathWhy(transport, muxOn, {
+    spread: !!mux.spread,
+    separate: !netId && separate.on && !["quic", "auto", "multi"].includes(transport),
+    dnsResolvers: has("dns") && dnsPath.on,
+  });
+  const more = rawIp4 ? paqetPaths(others, links) : others;
+  const listed = !onePath && !netId && (listing || more.length > 0);
+  const paths = listed ? pathsOf(dialHost, more) : [dialHost];
+  const netLink = netId ? linkBetween(links, netId, entry, exit) : undefined;
+  // One address becomes a list of them; the private network the tunnel runs over is its first.
+  const addPath = () => {
+    if (netLink) {
+      setListenHost("0.0.0.0");
+      setDialHost(netLink.a === acceptor ? netLink.addr_a : netLink.addr_b);
+      setNetId("");
+    }
+    setListing(true);
+  };
   // Reached at more than one address, the accepting side listens on every one it has.
   const everywhere = ["0.0.0.0", "[::]"].includes(listenHost) ? listenHost : paths.some(isV6) ? "[::]" : "0.0.0.0";
 
@@ -282,7 +320,7 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
     transport: joinTransport(transport, muxOn).core,
     profile,
     // Paqet, spoof and icmp listen on every IPv4 address (the panel gives an older paqet listening agent its own one).
-    listen: `${transport === "paqet" || transport === "spoof" || transport === "icmp" ? "0.0.0.0" : paths.length > 1 ? everywhere : listenHost}:${listenPort}`,
+    listen: `${rawIp4 ? "0.0.0.0" : paths.length > 1 ? everywhere : listenHost}:${listenPort}`,
     dial: hostPort(paths[0] ?? "", listenPort),
     fallbacks: paths.length > 1 ? paths.slice(1).map((h) => hostPort(h, listenPort)) : undefined,
     network: netId || undefined,
@@ -294,11 +332,14 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
     shadowtls_handshake: has("shadowtls") && stHandshake.trim() ? stHandshake.trim() : undefined,
     mux: muxSpecOf(mux, transport, muxOn),
     kcp: kcpSpecOf(kcp, transport, profile),
-    spoof: spoofOn ? spoofToPair(spoof).spoof : undefined,
+    spoof: spoofOn ? spoofToPair(spoof, mode).spoof : undefined,
     encryption: cipherOf(enc, transport),
     quic_obfs: obfsOf(obfs, has("quic") ? "quic" : transport),
+    auto_transports: smartOf(smartKinds, transport),
     max_conns_per_ip: perIpOf(perIp).value,
     udp_max_flows: protocol.includes("udp") ? udpFlowsOf(udpFlows).value : undefined,
+    entry_sockopt: sockoptOf(sockopt, "entry", transport),
+    exit_sockopt: sockoptOf(sockopt, "exit", transport),
     proxy_protocol: proxyOf(proxy, protocol),
     tls_cert: has("wss") && tls.mode !== "self" && tls.cert ? tls.cert : undefined,
     tls_key: has("wss") && tls.mode !== "self" && tls.key ? tls.key : undefined,
@@ -322,22 +363,22 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
   // Dialed at an IPv6 address, the accepting side listens on every address, IPv6 too (on every IPv4 one it
   // would never answer).
   useEffect(() => {
-    if (transport !== "paqet" && transport !== "icmp" && !netId && paths.some(isV6) && listenHost === "0.0.0.0") setListenHost("[::]");
-  }, [paths.join(), netId, listenHost, transport]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!rawIp4 && !netId && paths.some(isV6) && listenHost === "0.0.0.0") setListenHost("[::]");
+  }, [paths.join(), netId, listenHost, rawIp4]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Paqet runs over the public IPv4 addresses only: a private network is let go (back to the public
+  // Paqet, spoof and icmp run over the public IPv4 addresses only: a private network is let go (back to the public
   // addresses), and an IPv6 address to dial gives way to the accepting server's IPv4 one.
   const ipv4Choices = choices.filter((a) => !isV6(a));
-  // (Once, when Paqet is chosen, the tunnel is loaded or the accepting server changes: an IPv6 address typed
+  // (Once, when a raw IPv4 transport is chosen, the tunnel is loaded or the accepting server changes: an IPv6 address typed
   // afterwards is not replaced under the cursor, it gets the IPv4-only error.)
   useEffect(() => {
-    if ((transport !== "paqet" && transport !== "icmp") || !netReady) return;
+    if (!rawIp4 || !netReady) return;
     if (netId) {
       // Back to the public addresses, at the accepting server's IPv4 one.
       setNetId("");
       setListenHost("0.0.0.0");
       setDialHost(ipv4Choices[0] ?? "");
-    } else if (isV6(dialHost) && ipv4Choices[0]) {
+    } else if (dialHost && paqetPaths([dialHost], links).length === 0 && ipv4Choices[0]) {
       setDialHost(ipv4Choices[0]);
     }
   }, [transport, netReady, acceptor]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -362,7 +403,7 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
     if (moved && [entry, exit].some((id) => !online(id))) return t("te.moveOffline");
     if (!/^\d{1,5}$/.test(listenPort) || +listenPort < 1 || +listenPort > 65535) return t("wz.port", { server: serverName(acceptor) });
     if (!dialHost.trim() && !netId) return t("wz.dial", { server: serverName(acceptor), other: serverName(dialer) });
-    if ((transport === "paqet" || transport === "icmp") && isV6(dialHost)) return t("paqet.ip");
+    if (rawIp4 && isV6(dialHost)) return t("paqet.ip");
     if (isWs && !wsPath.startsWith("/")) return t("wz.wsPath");
     if (multi && !membersReady(members)) return t("wz.multi.need2");
     if (has("dns") && dnsProblem(dnsPath)) return t(dnsProblem(dnsPath)!);
@@ -378,7 +419,8 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
       const bad = kcpToSpec(kcp, profile).bad;
       if (bad) return t(`kcp.bad.${bad}`);
     }
-    if (spoofOn && spoofToPair(spoof).bad) return t("spoof.bad");
+    if (spoofOn && spoofToPair(spoof, mode).bad) return t("spoof.bad");
+    if (hasSockopt(transport) && sockoptBad(sockopt)) return t(`sockopt.bad.${sockoptBad(sockopt)}`);
     if (perIpOf(perIp).bad) return t("perip.bad");
     if (protocol.includes("udp") && udpFlowsOf(udpFlows).bad) return t("udpflows.bad");
     return "";
@@ -399,6 +441,7 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
   const locked = running || op?.state === "done";
   // The folded card: what is set in it (or what it holds), and whether the error is about one of its fields.
   const udpPorts = protocol.includes("udp");
+  const sockoptSet = !!(sockoptOf(sockopt, "entry", transport) || sockoptOf(sockopt, "exit", transport));
   const moreNote = noteOf(
     [
       transport !== "quic" && enc !== "auto" && t(`enc.${enc}`),
@@ -406,6 +449,7 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
       MUX_OPTIONAL.includes(transport) && !muxOn && pairOf("mux", t("mux.off")),
       !!muxSpec.spec && t("mux.title"),
       transport === "paqet" && !!kcpSpec.spec && pairOf(t("kcp.title"), t("kcp.custom")),
+      sockoptSet && t("sockopt.title"),
       isWs && wsPath !== "/" && pairOf(t("wz.wsPath"), wsPath),
       isWs && wsHost && pairOf("Host", wsHost),
       has("wss") && tls.mode === "self" && sni && pairOf("SNI", sni),
@@ -421,6 +465,7 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
     !cipherReady(enc, transport, encAck) ||
     !!muxSpec.bad ||
     (transport === "paqet" && !!kcpSpec.bad) ||
+    (hasSockopt(transport) && !!sockoptBad(sockopt)) ||
     !!perIpOf(perIp).bad ||
     (udpPorts && !!udpFlowsOf(udpFlows).bad) ||
     (isWs && !wsPath.startsWith("/"));
@@ -533,6 +578,18 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
             </Choice>
             {multi && <MultiPicker value={members} onChange={setMembers} port={listenPort} />}
             {has("dns") && <DnsResolvers value={dnsPath} onChange={setDnsPath} listener={serverName(acceptor)} dialer={serverName(dialer)} />}
+            {spoofOn && (
+              <SpoofFields
+                value={spoof}
+                onChange={setSpoof}
+                entryName={serverName(entry)}
+                exitName={serverName(exit)}
+                mode={mode}
+                listenPort={listenPort}
+                entryChoices={entryChoices}
+                exitChoices={exitChoices}
+              />
+            )}
             <WsModeChoice transport={transport} value={wsMode} onChange={setWsMode} />
             <Choice label={t("wz.profile")} value={profile} options={PROFILES.map((x) => [x, t(`wz.pf.${x}`)])} onChange={setProfile} hint={t(`wz.pf.${profile}.d`)} />
           </fieldset>
@@ -540,13 +597,16 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
           <fieldset className="card edit-sec" disabled={locked}>
             <legend>{t("te.where")}</legend>
             <p className="muted small">{t("wz.lead3", { acceptor: serverName(acceptor), dialer: serverName(dialer) })}</p>
-            <GreChoice value={netId} onChange={chooseNetwork} networks={networks} links={links} entry={entry} exit={exit} acceptor={acceptor} port={listenPort} serverName={serverName} blocked={transport === "icmp" ? t("icmp.noNetwork") : transport === "paqet" ? t("paqet.noNetwork") : undefined} />
-            {!netId && loadedHost !== null && !!linkWithAddress(links, loadedHost) && <p className="help warn-text">{t("te.greOff")}</p>}
+            {/* In a list of addresses a private network is one of them. */}
+            {paths.length < 2 && (
+              <GreChoice value={netId} onChange={chooseNetwork} networks={networks} links={links} entry={entry} exit={exit} acceptor={acceptor} port={listenPort} serverName={serverName} blocked={transport === "icmp" ? t("icmp.noNetwork") : transport === "spoof" ? t("spoof.noNetwork") : transport === "paqet" ? t("paqet.noNetwork") : undefined} />
+            )}
+            {!netId && loadedHost !== null && !!linkWithAddress(links, loadedHost) && !paths.includes(loadedHost) && <p className="help warn-text">{t("te.greOff")}</p>}
             <div className="grid-2">
               <div className="field">
                 <label htmlFor="te-port">{t("wz.port", { server: serverName(acceptor) })}</label>
                 <input className="text mono" id="te-port" dir="ltr" inputMode="numeric" value={listenPort} onChange={(e) => setListenPort(e.target.value.trim())} />
-                {transport === "auto" && <span className="help">{t("wz.autoPorts", { server: serverName(acceptor), tcp: listenPort, udp: listenPort, ws: String(+listenPort + 1) })}</span>}
+                {transport === "auto" && <span className="help">{t("wz.autoPorts", { server: serverName(acceptor), ports: smartPorts(smartKinds, listenPort, lang) })}</span>}
                 {multi && (
                   <span className="help" dir="auto">
                     {t("wz.multiPorts", { server: serverName(acceptor), ports: multiPorts(+listenPort, members).map((m) => `${m.transport} ${m.proto} ${m.port}`).join(" · ") })}
@@ -554,14 +614,14 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
                 )}
                 {(transport === "quic" || transport === "kcp" || transport === "dns") && <span className="help">{t("wz.portUdp")}</span>}
               </div>
-              {!smart && (
+              {!listed && (
                 <div className="field" hidden={!!netId}>
                   <label htmlFor="te-dial">{t("wz.dial", { server: serverName(acceptor), other: serverName(dialer) })}</label>
                   <input className="text mono" id="te-dial" dir="ltr" value={dialHost} placeholder="203.0.113.5" onChange={(e) => setDialHost(e.target.value.trim())} />
-                  {(transport === "paqet" || transport === "icmp") && <span className="help">{transport === "icmp" ? t("icmp.ipv4Only") : t("paqet.ipv4Only")}</span>}
-                  {((transport === "paqet" || transport === "icmp") ? ipv4Choices : choices).length > 0 && (
+                  {rawIp4 && <span className="help">{transport === "icmp" ? t("icmp.ipv4Only") : transport === "spoof" ? t("spoof.ipv4Only") : t("paqet.ipv4Only")}</span>}
+                  {(rawIp4 ? ipv4Choices : choices).length > 0 && (
                     <span className="addr-chips">
-                      {((transport === "paqet" || transport === "icmp") ? ipv4Choices : choices).map((a) => (
+                      {(rawIp4 ? ipv4Choices : choices).map((a) => (
                         <button key={a} type="button" className={`pchip as-btn ${a === dialHost ? "on" : ""}`} dir="ltr" onClick={() => setDialHost(a)}>
                           {a}
                         </button>
@@ -572,9 +632,10 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
                 </div>
               )}
             </div>
-            {smart && (
+            {listed ? (
               <Paths
                 id="te-path"
+                transport={transport}
                 value={paths}
                 onChange={(list) => {
                   setDialHost(list[0] ?? "");
@@ -588,9 +649,9 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
                 acceptor={acceptor}
                 serverName={serverName}
               />
+            ) : (
+              <AddPath why={onePath ? t(onePath) : netId && !netLink ? t("paths.needLink") : undefined} onAdd={addPath} />
             )}
-            {transport === "auto" && !!netId && <p className="help">{t("paths.only")}</p>}
-            {transport === "auto" && !netId && !!mux.spread && <p className="help">{t("paths.spread")}</p>}
             {!netId && (
               <SeparateDownloadFields
                 id="te-sep"
@@ -598,18 +659,19 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
                 onChange={setSeparate}
                 transport={transport}
                 listenPort={listenPort}
-                choices={(transport === "paqet" || transport === "icmp") ? ipv4Choices : choices}
+                choices={rawIp4 ? ipv4Choices : choices}
                 acceptorName={serverName(acceptor)}
                 onRequireMux={() => setMuxOn(true)}
               />
             )}
-            {has("wss") && <TlsChoice value={tls} onChange={setTls} server={acceptor} serverName={serverName(acceptor)} onHost={(h) => setDialHost(h)} />}
+            {has("wss") && <TlsChoice value={tls} onChange={setTls} server={acceptor} serverName={serverName(acceptor)} onHost={(h) => !listed && setDialHost(h)} />}
           </fieldset>
 
           <fieldset className="card edit-sec" disabled={locked}>
             <legend>{t("te.ports")}</legend>
             <p className="muted small">{t("wz.lead4")}</p>
             <div className="field wz-narrow">
+              {(tunnel.backupOf || tunnel.backup) && <p className="help">{t(tunnel.backupOf ? "bs.editBackup" : "bs.editMain", { name: tunnel.backupOf ?? tunnel.backup ?? "" })}</p>}
               <label htmlFor="te-ports">{t("wz.ports")}</label>
               <input className="text mono" id="te-ports" dir="ltr" value={ports} placeholder="443, 8080-8090" onChange={(e) => setPorts(e.target.value)} />
               <span className="help">{t("wz.portsHelp")}</span>
@@ -658,21 +720,22 @@ export function TunnelEdit({ tunnel, servers, preset, onBack }: { tunnel: Tunnel
                 <h4 className="more-h">{t("te.how")}</h4>
                 <EncryptionChoice value={enc} onChange={setEnc} transport={transport} ack={encAck} onAck={setEncAck} />
                 {has("quic") && <QuicObfs value={obfs} onChange={setObfs} />}
+                {transport === "auto" && <SmartChoice value={smartKinds} onChange={setKinds} old={oldForChoice} port={listenPort} />}
                 <MuxToggle transport={transport} value={muxOn} onChange={setMuxOn} />
                 <SpreadToggle transport={transport} value={mux} onChange={setMux} />
                 {(muxOn || !MUX_OPTIONAL.includes(transport)) && (
                   <More title={t("mux.title")} note={muxSpec.spec ? t("mux.custom") : t("mux.fromProfile")} show={!!muxSpec.bad}>
-                      <MuxFields value={mux} onChange={setMux} profile={profile} transport={transport} />
-                    </More>
+                    <MuxFields value={mux} onChange={setMux} profile={profile} transport={transport} />
+                  </More>
+                )}
+                {hasSockopt(transport) && (
+                  <More title={t("sockopt.title")} note={t(sockoptSet ? "sockopt.set" : "sockopt.unset")} show={!!error && !!sockoptBad(sockopt)}>
+                    <SockoptFields value={sockopt} onChange={setSockopt} transport={transport} entryName={serverName(entry)} exitName={serverName(exit)} />
+                  </More>
                 )}
                 {transport === "paqet" && (
                   <More title={t("kcp.title")} note={kcpSpec.spec ? t("kcp.custom") : t("kcp.fromProfile")} show={!!error && !!kcpSpec.bad}>
                     <KcpFields value={kcp} onChange={setKcp} profile={profile} />
-                  </More>
-                )}
-                {spoofOn && (
-                  <More title={t("spoof.title")} note={t("spoof.note")} show={!!error && !!spoofToPair(spoof).bad}>
-                    <SpoofFields value={spoof} onChange={setSpoof} entryName={serverName(entry)} exitName={serverName(exit)} />
                   </More>
                 )}
               </div>

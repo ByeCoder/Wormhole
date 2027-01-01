@@ -83,6 +83,10 @@ pub enum Request {
     /// The path MTU to `remote` (another server's public address), measured with pings
     /// that may not be fragmented. Since 2.7.0.
     NetPmtu { remote: String },
+    /// Whether a TCP connection from this server to `host:port` opens (it is closed at once):
+    /// for a direct download, if the exit side's port can be reached from the entry side.
+    /// Since 1.5.0.
+    TcpReach { host: String, port: u16 },
     /// Listen for one benchmark test session ([`wormhole::bench`]) over `transport` with the
     /// tunnel `profile`, on `port` of every IPv4 address, or of the address `bind` (this
     /// server's IPv6 address: a listener of its own beside the IPv4 one on the same port)
@@ -312,6 +316,17 @@ pub struct PmtuReply {
     pub mtu: Option<u32>,
 }
 
+/// The answer to [`Request::TcpReach`]: how long the connection took, or why there was none
+/// (`timeout`, `refused`, `resolve`, or the system's words).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReachReply {
+    pub ok: bool,
+    #[serde(default)]
+    pub ms: Option<f64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PingReply {
     pub ok: bool,
@@ -407,10 +422,12 @@ impl KcpSpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpoofSpec {
-    /// This side's forged source address (one). Mutually exclusive with `spoof_ips`.
+    /// This side's forged source address or range/CIDR (one). Mutually exclusive with
+    /// `spoof_ips`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spoof_ip: Option<String>,
-    /// This side's forged source addresses, used round-robin.
+    /// This side's forged source addresses, ranges, CIDRs or `spoof-scan` lines, used
+    /// round-robin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spoof_ips: Vec<String>,
     /// The source the peer forges (receive filter only). Left out: accept any source.
@@ -419,14 +436,51 @@ pub struct SpoofSpec {
     /// The peer's real address, where replies go. Required on the listening side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_ip: Option<String>,
-    /// The forged TCP source port. Left out: the tunnel's real port.
+    /// The forged TCP/UDP source port. Left out: the receive port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// Dialing side: local receive port. Left out: `remote`'s port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recv_port: Option<u16>,
+    /// Listening side: peer's receive port. Left out: `listen`'s port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_port: Option<u16>,
+    /// Carrier protocol (`tcp`, `tcp-ack`, `udp`, `icmp`, `icmpv6`) for both directions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Outgoing carrier protocol (overrides `protocol`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_protocol: Option<String>,
+    /// Incoming carrier protocol (overrides `protocol`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recv_protocol: Option<String>,
 }
 
 impl SpoofSpec {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The incoming carrier protocol name (`tcp` by default).
+    pub fn effective_recv_proto(&self) -> &str {
+        self.recv_protocol
+            .as_deref()
+            .or(self.protocol.as_deref())
+            .unwrap_or("tcp")
+    }
+
+    /// Whether this side uses any 1.5.0 `spoof` capability (non-TCP/asymmetric carrier
+    /// protocols, `recv_port`/`peer_port`, or IPv4 ranges/CIDRs).
+    pub fn uses_v2(&self) -> bool {
+        let non_plain = |s: &str| s.trim().parse::<std::net::Ipv4Addr>().is_err();
+        self.recv_port.is_some()
+            || self.peer_port.is_some()
+            || self.protocol.is_some()
+            || self.send_protocol.is_some()
+            || self.recv_protocol.is_some()
+            || self.spoof_ip.as_deref().is_some_and(non_plain)
+            || self.spoof_ips.iter().any(|s| non_plain(s))
+            || self.peer_spoof_ip.as_deref().is_some_and(non_plain)
     }
 }
 
@@ -477,8 +531,9 @@ pub struct Spec {
     pub listen: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
-    /// The dialing side of an `auto` tunnel: other addresses of the same server, in the order
-    /// they are tried when `remote` does not work. Only an agent of 1.3.0 or newer reads them.
+    /// The dialing side: other addresses of the same server, in the order
+    /// they are tried when `remote` does not work. An agent reads them from 1.3.0 for
+    /// `auto`, and from 1.5.0 for the other transports with mux.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_remotes: Vec<String>,
     /// Sent when a tunnel is made or its token changes; `None` keeps the one in the file.
@@ -537,6 +592,10 @@ pub struct Spec {
     /// reads it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quic_obfs: bool,
+    /// An `auto` tunnel's transports, in the order they are tried. Left out: the core's own
+    /// (tcpmux, kcp, ws). Only an agent of 1.5.0 or newer reads it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_transports: Vec<String>,
     /// Entry side: `[tuning] max_conns_per_ip`. Left out: no limit. Only an agent of 2.4
     /// or newer reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -551,6 +610,10 @@ pub struct Spec {
     /// unknown field there without a word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_protocol: Option<String>,
+    /// This side's `[tunnel.sockopt]`: options for the tunnel's TCP connections. Left out:
+    /// the system's. Only an agent of 1.5.0 or newer reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sockopt: Option<wormhole::config::SockoptConfig>,
     /// Server-to-server separate download (`[tunnel] separate_download = true`), splitting
     /// upload (`entry -> exit`) and download (`exit -> entry`) across two endpoints. Only an
     /// agent of 1.4.0 or newer reads it.
@@ -783,9 +846,12 @@ pub struct TunnelInfo {
     pub encryption: String,
     pub listen: Option<String>,
     pub remote: Option<String>,
-    /// The other addresses an `auto` tunnel's dialing side may use, in order.
+    /// The other addresses the dialing side may use, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_remotes: Vec<String>,
+    /// The transports chosen for an `auto` tunnel; empty: the core's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_transports: Vec<String>,
     pub forwards: Vec<ForwardInfo>,
     /// systemd says the service runs. `None` where systemd is not there to ask.
     pub active: Option<bool>,

@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
 
-use super::ResetReason;
+use super::{ResetReason, Via};
 use crate::mux::SessionConfig;
 
 const GOAWAY: &[u8] = b"GOAWAY";
@@ -39,8 +39,7 @@ const MAX_STREAM_FALLBACK: usize = 256 * 1024;
 pub struct QuicSession {
     shared: Arc<Shared>,
     incoming: tokio::sync::Mutex<mpsc::UnboundedReceiver<(QuicStream, Bytes)>>,
-    /// The transport name the status shows (a `multi` member's), once set.
-    transport: std::sync::OnceLock<&'static str>,
+    via: std::sync::OnceLock<Via>,
     /// Where its streams and bytes are counted, once set.
     usage: std::sync::OnceLock<std::sync::Arc<super::TransportUsage>>,
 }
@@ -146,19 +145,35 @@ impl QuicSession {
         Self {
             shared,
             incoming: tokio::sync::Mutex::new(rx),
-            transport: std::sync::OnceLock::new(),
+            via: std::sync::OnceLock::new(),
             usage: std::sync::OnceLock::new(),
         }
     }
 
-    /// Names the transport this session runs over, for the status (a `multi` member); a
-    /// plain QUIC tunnel leaves it unset, as other single-transport tunnels do.
+    /// Notes which way this session took (once; later calls change nothing).
+    pub fn set_via(&self, via: Via) {
+        let _ = self.via.set(via);
+    }
+
+    /// Names the transport this session runs over, for the status (a `multi` member).
     pub fn named(self, name: &'static str) -> Self {
-        let _ = self.transport.set(name);
+        let _ = self.via.set(Via::accepted(name));
         self
     }
 
-    /// The name set by [`QuicSession::named`], if any.
+    /// The way noted by [`QuicSession::set_via`] or [`QuicSession::named`], if any.
+    pub fn via(&self) -> Option<&Via> {
+        self.via.get()
+    }
+
+    /// Whether [`QuicSession::close`] ended it, rather than the peer or the network.
+    pub fn closed_locally(&self) -> bool {
+        matches!(
+            self.shared.conn.close_reason(),
+            Some(quinn::ConnectionError::LocallyClosed)
+        )
+    }
+
     /// Counts streams and bytes into `usage` (see [`super::Session::set_usage`]).
     pub fn set_usage(&self, usage: std::sync::Arc<super::TransportUsage>) {
         let _ = self.usage.set(usage);
@@ -169,7 +184,7 @@ impl QuicSession {
     }
 
     pub fn transport(&self) -> Option<&'static str> {
-        self.transport.get().copied()
+        self.via.get().map(|v| v.transport)
     }
 
     /// Opens a stream starting with `syn`; data may follow at once. Fails (so another

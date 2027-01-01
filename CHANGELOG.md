@@ -1,5 +1,81 @@
 # Changelog
 
+## 1.5.0 - 2027-01-01
+
+- **Fuzzy, zero-drop `multi` transport with initial-byte failover & full-pool bandwidth scaling.**
+  - **Fuzzy multi-metric session scoring.** `SessionPool` now scores sessions across smoothed RTT,
+    RTT jitter (`rttvar`), in-flight unanswered keepalive pings, per-transport recent drop strikes
+    (exponentially decaying half-life), a warmup caution multiplier on brand-new sessions, a live
+    throughput bonus (`bytes_received` rate), and `±15%` randomized jitter so concurrent bursts
+    spread smoothly across every healthy transport instead of herding onto one link or getting
+    trapped on a flapping member.
+  - **No false keepalive drops under heavy video/reel bursts.** Multiplexed sessions now track an
+    8-slot in-flight ping ring with `unanswered_since` wall-clock deadlines and `20 s` `idle_timeout`
+    on multi-path pools (`multi`, `multi_member`, `mux.spread`), so RTT variance during bursty
+    streams never triggers spurious timeout kills while truly silent links are quarantined within
+    seconds.
+  - **Zero-drop initial-byte stream replay & >= 2 sessions per member.** `relay_stream_resilient`
+    buffers up to `64 KiB` of the client's opening request and transparently replays it onto a
+    healthy sibling session if the chosen stream drops or stalls for `3 s` before any response
+    arrives — keeping Instagram feeds, Reels, and video seeks uninterrupted. `multi` also keeps at
+    least `2` mux sessions per member transport whenever `mux.connections >= 2` so every healthy
+    transport contributes full aggregate bandwidth. Guide: [`multi`](docs/transports.md#multi).
+- **Backup entry server.** Any tunnel can now have an always-connected **backup server** — a second
+  entry server paired to the same exit with the same user ports, targets, and connection settings
+  (and its own token). User-port edits propagate automatically to the backup (with a one-click sync
+  banner if the backup was offline), **Make main** swaps primary and backup atomically, **Separate**
+  turns them into independent tunnels, and Telegram down alerts report whether the backup is ready
+  along with its address. Guide: [A backup server](docs/panel.md#a-backup-server).
+- **Custom `smart` (`auto`) transport list (`quic` & self-signed `wss`) and `fallback_remotes` on every mux transport.**
+  - `[tunnel] auto_transports` lets you choose and order any subset of `tcpmux`, `kcp`, `ws`,
+    sealed `quic` (UDP `port + 1`), and certificate-free `wss` (TCP `port + 2`), configured in the
+    panel under *What smart uses, in order* (new `smart` tunnels default to
+    `["tcpmux", "kcp", "ws", "quic"]`).
+  - `[tunnel] fallback_remotes` (up to four ordered addresses with staggered parallel dialing,
+    backoff, and automatic failback, *Add a backup address* in the panel) now works on **every**
+    multiplexed transport (`tcpmux`, `ws`, `wss`, `kcp`, `quic`, `paqet`, `grpc`, `xhttp`,
+    `shadowtls`, and `dns`), not just `auto`. Guide:
+    [More than one address](docs/transports.md#more-than-one-address).
+- **Linux `[tunnel.sockopt]` TCP kernel options.** Set `mss` (`TCP_MAXSEG`), `user_timeout_secs`
+  (`TCP_USER_TIMEOUT`), `congestion` (`bbr`, `cubic`, …), `interface` (`SO_BINDTODEVICE`), `mark`
+  (`SO_MARK`), and up to 16 raw `[[tunnel.sockopt.custom]]` `setsockopt` entries per side on TCP
+  transports (`tcp`, `tcpmux`, `ws`, `wss`, `grpc`, `xhttp`, `shadowtls`, and the TCP members of
+  `auto` and `multi`), validated by `wormhole check` and editable under **TCP socket options** in
+  the panel. Guide: [`[tunnel.sockopt]`](docs/configuration.md#tunnelsockopt).
+- **64-stream / 15 s sustained speed test & well-curb gauge.** `wormhole speedtest` and the panel's
+  **Tools** tab now saturate high-bandwidth paths with `64` parallel streams for `15 s` each way
+  (exit cap raised to `136`, falling back automatically for older agents), reporting the best
+  sustained 5-second window plus peak second and exact exit-arrived upload bytes. Guide:
+  [Speed test](docs/speedtest.md).
+- **Half-tunnel tab & live download-path reachability check.** Every tunnel's page now includes a
+  dedicated **Half tunnel** tab for Xray / `3x-ui` XHTTP links and subscriptions (`vless://`,
+  `trojan://`, `ss://`, and raw `downloadSettings` JSON) alongside the `[[forward]]
+  direct_download` toggle, plus a **Check the download path** button (`/api/tunnels/reach`) that
+  verifies the exit inbound listens publicly and tests TCP reachability from the entry server.
+  Guide: [Half tunnel](docs/direct-download.md).
+- **Overhauled `spoof` transport (`ParsaKSH/spoof-tunnel` parity) & built-in `wormhole spoof-scan`.**
+  - **Multi-protocol & asymmetric forged carriers (`tcp`, `udp`, `icmp`, `icmpv6`, `tcp-ack`).**
+    `transport = "spoof"` now defaults to **TCP SYN** segments (`0x02`) with `DF = 0` and 8-byte
+    aligned IPv4 fragmentation above MTU so stateful middleboxes no longer drop unestablished
+    `ACK|PSH` segments and sub-1500 MTU links no longer blackhole ICMP `Fragmentation Needed`
+    notices to forged IPs. Supports `udp`, `icmp` (type 8), `icmpv6` (IP protocol `58` Echo Request
+    directly inside IPv4), and `tcp-ack`, with independent `send_protocol` / `recv_protocol` per
+    direction.
+  - **Fixed multi-IP rotation, `mux.connections > 1` port clashes, firewall rules & `rp_filter`.**
+    Incoming forged packets now map back to the canonical peer endpoint so round-robin `spoof_ips`
+    rotation never breaks KCP's `(peer, conv)` demultiplexer; all `mux.connections` sessions on the
+    dialer share a single `SpoofDialMux` carrier socket; separate `recv_port` / `peer_port` prevents
+    port `443` collisions with `[[forward]]` listeners; and `SpoofFirewall` installs proper
+    unfiltered `raw` / `filter` rules, suppresses kernel `RST`, `SYN,ACK` and `ICMP echo-reply`
+    leaks toward whitelisted forged IPs, and relaxes/restores Linux `rp_filter` automatically.
+  - **Compact IP range / CIDR pools & `wormhole spoof-scan` (`send` / `recv`).** `spoof_ip`,
+    `spoof_ips`, `spoof_ips_file` and `peer_spoof_ip` accept single IPv4s, inclusive `A-B` ranges,
+    CIDRs (`/8`–`/32`), and `wormhole spoof-scan` output lines in `O(1)` memory per range. The new
+    `wormhole spoof-scan recv` and `wormhole spoof-scan send` CLI subcommands test candidate IPs and
+    subnets across the live path (rejecting NAT-rewritten sources) and save passing IPs ready for
+    the config or web panel.
+  - Guide: [`spoof`](docs/transports.md#spoof).
+
 ## 1.4.0 - 2026-12-29
 
 - **Use separate download — both inside Wormhole tunnels and direct from exit (`3x-ui` / Xray XHTTP).**

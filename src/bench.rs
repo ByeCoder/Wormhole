@@ -247,6 +247,81 @@ mod tests {
         );
     }
 
+    /// Carries one connection's bytes from `from` to `to` at `mbps`, each `delay` late, with a
+    /// queue of 2 MB before the narrow part, as a router has.
+    async fn narrow(
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        mbps: f64,
+        delay: Duration,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::Instant;
+        const PIECE: usize = 16 * 1024;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>, Instant)>(2_000_000 / PIECE);
+        tokio::spawn(async move {
+            let mut free = Instant::now();
+            loop {
+                let mut piece = vec![0; PIECE];
+                let Ok(n @ 1..) = from.read(&mut piece).await else {
+                    return;
+                };
+                piece.truncate(n);
+                let dt = Duration::from_secs_f64(n as f64 * 8.0 / mbps / 1e6);
+                free = free.max(Instant::now()) + dt;
+                if tx.send((piece, free + delay)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        while let Some((piece, at)) = rx.recv().await {
+            tokio::time::sleep_until(at).await;
+            if to.write_all(&piece).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The test finds the speed of a line whose speed is known, both ways.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_speed_of_a_known_line_is_found() {
+        const LINE: f64 = 60.0;
+        let acceptor = listen(
+            "127.0.0.1:0",
+            TOKEN,
+            TransportKind::Tcpmux,
+            "balanced",
+            None,
+        )
+        .await
+        .unwrap();
+        let far = acceptor.local_addr().unwrap();
+        tokio::spawn(answer(acceptor, Duration::from_secs(10)));
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = relay.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((user, _)) = relay.accept().await {
+                let there = tokio::net::TcpStream::connect(far).await.unwrap();
+                let ((ur, uw), (tr, tw)) = (user.into_split(), there.into_split());
+                let delay = Duration::from_millis(40);
+                tokio::spawn(narrow(ur, tw, LINE, delay));
+                tokio::spawn(narrow(tr, uw, LINE, delay));
+            }
+        });
+        let kind = TransportKind::Tcpmux;
+        let limit = Duration::from_secs(10);
+        let (session, _) = dial(&near, TOKEN, kind, "balanced", None, limit)
+            .await
+            .unwrap();
+        let speed = speed(&session, 4, 32).await.unwrap();
+        for rate in [&speed.download, &speed.upload] {
+            assert!(
+                (LINE * 0.8..LINE * 1.05).contains(&rate.mbps),
+                "a {LINE} Mbit/s line: {speed:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn tcpmux_and_ws_are_measured() {
         for kind in [TransportKind::Tcpmux, TransportKind::Ws] {

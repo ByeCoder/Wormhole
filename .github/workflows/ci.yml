@@ -7,6 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CFLAGS_x86_64_unknown_linux_musl: -march=x86-64 -mtune=generic
 
 jobs:
   # Formatting and lints, which fail in seconds: kept apart from the tests, so a mistake
@@ -28,6 +29,11 @@ jobs:
       # The web panel (panel/); without its web app built, the binary embeds a placeholder
       # page, which is all a lint needs.
       - run: cargo clippy -p wormhole-panel --all-targets -- -D warnings
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test
+        working-directory: panel/web
 
   # The core's tests and the panel's run side by side: each takes a few minutes.
   test-core:
@@ -341,6 +347,14 @@ jobs:
         run: |
           shellcheck tests/paqet_ns.sh
           sudo bash tests/paqet_ns.sh target/debug/wormhole
+      - name: Spoof scan and mutual IP-spoofing tunnel across Linux network namespaces
+        run: |
+          shellcheck tests/spoof_ns.sh
+          sudo bash tests/spoof_ns.sh target/debug/wormhole
+      - name: TCP socket options across Linux network namespaces
+        run: |
+          shellcheck tests/sockopt_ns.sh
+          sudo bash tests/sockopt_ns.sh target/debug/wormhole
 
   # The panel the way a person uses it: Playwright drives a real browser against a real panel
   # and a real agent (tunnels run as child processes, so no systemd is needed here). It covers

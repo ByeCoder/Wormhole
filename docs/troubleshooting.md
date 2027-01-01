@@ -33,6 +33,11 @@ logs `could not connect to target`. `target` is dialed from the exit, so
 that mux is on (`wormhole check` warns otherwise). A v0.2 exit does not support UDP at all.
 A rule with `duplicate` needs the exit at v0.5 or newer.
 
+**It connects, then stalls, or pages load halfway.** Small packets pass and large ones are
+lost on the way (common when the servers' own link runs inside another tunnel). On a TCP
+transport set `mss = 1360` in [`[tunnel.sockopt]`](configuration.md#tunnelsockopt) on one
+side, then try 1200; in the panel it is under **TCP socket options**.
+
 **It is slow.**
 
 - **On a lossy path,** TCP-based transports collapse; try `kcp`, or `quic` with

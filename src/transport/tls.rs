@@ -159,13 +159,54 @@ impl ServerCertVerifier for Pinned {
 pub fn acceptor(cert: &Path, key: &Path) -> io::Result<TlsAcceptor> {
     let provider = provider();
     let resolver = ReloadingCert::new(cert, key, provider.clone())?;
+    acceptor_with(provider, Arc::new(resolver))
+}
+
+/// Listening side: serves a self-signed certificate made now and kept in memory, for peers
+/// that prove themselves inside the TLS connection.
+#[cfg(feature = "quic")]
+pub fn self_signed_acceptor() -> io::Result<TlsAcceptor> {
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+        .map_err(io::Error::other)?;
+    let key = PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into());
+    let provider = provider();
+    let certified = CertifiedKey::from_der(vec![made.cert.der().clone()], key, &provider)
+        .map_err(io::Error::other)?;
+    acceptor_with(provider, Arc::new(OneCert(Arc::new(certified))))
+}
+
+/// Certificates are made with the crate that comes with the `quic` feature; config
+/// validation refuses what would need one without it.
+#[cfg(not(feature = "quic"))]
+pub fn self_signed_acceptor() -> io::Result<TlsAcceptor> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this build cannot make certificates (the `quic` feature is off)",
+    ))
+}
+
+fn acceptor_with(
+    provider: Arc<CryptoProvider>,
+    resolver: Arc<dyn ResolvesServerCert>,
+) -> io::Result<TlsAcceptor> {
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(resolver));
+        .with_cert_resolver(resolver);
     config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+#[cfg(feature = "quic")]
+#[derive(Debug)]
+struct OneCert(Arc<CertifiedKey>);
+
+#[cfg(feature = "quic")]
+impl ResolvesServerCert for OneCert {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
 }
 
 /// Serves the certificate from `cert` / `key`, reloading them when their modification

@@ -29,9 +29,9 @@ and take these **three files** from **Assets**. For `x86_64`, for example (the n
 newest version):
 
 ```
-wormhole-v1.4.0-x86_64-linux.tar.gz
-wormhole-v1.4.0-x86_64-linux.tar.gz.sha256
-wormhole-v1.4.0-x86_64-linux.tar.gz.sig
+wormhole-v1.5.0-x86_64-linux.tar.gz
+wormhole-v1.5.0-x86_64-linux.tar.gz.sha256
+wormhole-v1.5.0-x86_64-linux.tar.gz.sig
 ```
 
 The two small files (`.sha256` and `.sig`) are the main file's signature: the script checks with
@@ -43,7 +43,7 @@ With any program that copies files to a server (WinSCP, MobaXterm, FileZilla), p
 in `/root` on the server. Or from your own computer's terminal:
 
 ```bash
-scp wormhole-v1.4.0-x86_64-linux.tar.gz* root@SERVER-IP:/root/
+scp wormhole-v1.5.0-x86_64-linux.tar.gz* root@SERVER-IP:/root/
 ```
 
 ## 4. Unpack and run
@@ -52,8 +52,8 @@ On the server, as root:
 
 ```bash
 cd /root
-tar -xzf wormhole-v1.4.0-x86_64-linux.tar.gz
-bash wormhole-v1.4.0-x86_64-linux/scripts/wormhole.sh
+tar -xzf wormhole-v1.5.0-x86_64-linux.tar.gz
+bash wormhole-v1.5.0-x86_64-linux/scripts/wormhole.sh
 ```
 
 The usual Wormhole menu opens. The script finds the file next to it and says it installs from it
@@ -64,7 +64,7 @@ The usual Wormhole menu opens. The script finds the file next to it and says it 
 Pick the web panel in the menu, or directly:
 
 ```bash
-bash wormhole-v1.4.0-x86_64-linux/scripts/wormhole.sh panel install
+bash wormhole-v1.5.0-x86_64-linux/scripts/wormhole.sh panel install
 ```
 
 The Let's Encrypt certificate comes from Let's Encrypt, not GitHub. If that cannot be reached
@@ -76,7 +76,7 @@ In the panel, *Servers*, *Add server*. The command it shows needs GitHub: take *
 code** at its end and run on the server:
 
 ```bash
-bash wormhole-v1.4.0-x86_64-linux/scripts/wormhole.sh --agent JOIN_CODE
+bash wormhole-v1.5.0-x86_64-linux/scripts/wormhole.sh --agent JOIN_CODE
 ```
 
 The agent is best on the same version as the panel.
@@ -90,8 +90,8 @@ in the names of the files you downloaded):
 
 ```bash
 cd /root
-tar -xzf wormhole-v1.4.0-x86_64-linux.tar.gz
-bash wormhole-v1.4.0-x86_64-linux/scripts/wormhole.sh update
+tar -xzf wormhole-v1.5.0-x86_64-linux.tar.gz
+bash wormhole-v1.5.0-x86_64-linux/scripts/wormhole.sh update
 ```
 
 The panel, the core and this server's tunnels move to the new version.
@@ -106,7 +106,7 @@ That is for servers with the same CPU as the panel's server (all `x86_64`, say).
 with another CPU with its own file, as above:
 
 ```bash
-bash wormhole-v1.4.0-aarch64-linux/scripts/wormhole.sh update
+bash wormhole-v1.5.0-aarch64-linux/scripts/wormhole.sh update
 ```
 
 ## If something goes wrong
@@ -121,7 +121,7 @@ bash wormhole-v1.4.0-aarch64-linux/scripts/wormhole.sh update
 If the file is somewhere else, give its path yourself:
 
 ```bash
-wormhole-manager install --file /path/wormhole-v1.4.0-x86_64-linux.tar.gz
+wormhole-manager install --file /path/wormhole-v1.5.0-x86_64-linux.tar.gz
 ```
 
 `--file` works with `install`, `update`, `panel install` and `--agent`.

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
+use wormhole::config::SockoptConfig;
 
 use crate::config::random_hex;
 use crate::hub::Hub;
@@ -34,8 +35,8 @@ pub struct PairRequest {
     pub listen: String,
     /// The address the dialing side connects to: the accepting server's, as the other sees it.
     pub dial: String,
-    /// `auto` only: other addresses of the accepting server (`host:port`), in the order the
-    /// dialing side tries them when `dial` does not work. Ignored for other transports.
+    /// Other addresses of the accepting server (`host:port`), in the order the dialing side
+    /// tries them when `dial` does not work. Ignored without mux or on `multi`/`spoof`.
     #[serde(default)]
     pub fallbacks: Vec<String>,
     pub pool: Option<u32>,
@@ -81,6 +82,10 @@ pub struct PairRequest {
     /// on both sides. Ignored for other transports.
     #[serde(default)]
     pub quic_obfs: bool,
+    /// auto: the transports it uses, in the order they are tried, the same on both sides.
+    /// Left out: tcpmux, kcp and ws. Ignored for other transports.
+    #[serde(default)]
+    pub auto_transports: Vec<String>,
     /// The entry side's `tuning.max_conns_per_ip`; left out or 0: no limit.
     #[serde(default)]
     pub max_conns_per_ip: Option<u32>,
@@ -88,6 +93,12 @@ pub struct PairRequest {
     /// default of the entry side's version.
     #[serde(default)]
     pub udp_max_flows: Option<u32>,
+    /// Each side's `[tunnel.sockopt]` (interfaces and marks are a server's own). Ignored for
+    /// a transport that does not run over TCP.
+    #[serde(default)]
+    pub entry_sockopt: Option<SockoptConfig>,
+    #[serde(default)]
+    pub exit_sockopt: Option<SockoptConfig>,
     /// `v1` or `v2`: every TCP port of the tunnel starts its connections to the target with
     /// a PROXY header naming the user. Left out or `off`: none.
     #[serde(default)]
@@ -206,8 +217,10 @@ impl PairRequest {
             spoof: self.spoof_for(role),
             encryption: self.chosen_encryption().map(str::to_owned),
             quic_obfs: self.sealed(),
+            auto_transports: self.smart_transports().to_vec(),
             max_conns_per_ip: (role == "entry").then(|| self.per_ip_limit()).flatten(),
             udp_max_flows: (role == "entry").then(|| self.udp_flows()).flatten(),
+            sockopt: self.sockopt(role).cloned(),
             // Only the entry side has forward rules; the exit side needs nothing written.
             proxy_protocol: (role == "entry")
                 .then(|| self.proxy_version().map(str::to_owned))
@@ -337,6 +350,10 @@ impl PairRequest {
         if release_at_least(&server.version, PAQET_ANY_SINCE) {
             return Ok(());
         }
+        // On its one address it would not answer at the others.
+        if !self.paths().is_empty() {
+            bail!("old_agent_paqet_any:{acceptor}:{}", server.version);
+        }
         let own = server
             .health
             .as_ref()
@@ -370,10 +387,36 @@ impl PairRequest {
         self.transport == "spoof"
     }
 
-    /// The other addresses an `auto` tunnel may use (none for any other transport, or with
-    /// `mux.spread`).
+    /// Whether this spoof tunnel uses any 1.5.0 capability (carrier protocols,
+    /// `recv_port`/`peer_port`, or IPv4 ranges/CIDRs).
+    fn needs_spoof_v2(&self) -> bool {
+        self.is_spoof()
+            && self
+                .spoof
+                .as_ref()
+                .is_some_and(|p| p.entry.uses_v2() || p.exit.uses_v2())
+    }
+
+    /// The transports chosen for an `auto` tunnel; none: the core's own.
+    fn smart_transports(&self) -> &[String] {
+        if self.transport == "auto" {
+            &self.auto_transports
+        } else {
+            &[]
+        }
+    }
+
+    /// The other addresses the tunnel may use (none without mux, or on transports that do
+    /// not support multiple dial addresses).
     fn paths(&self) -> &[String] {
-        if self.transport == "auto" && !self.spread() {
+        let mux = self.mux.as_ref().and_then(|m| m.enabled) != Some(false);
+        let dns_resolvers = self.transport == "dns" && self.dns_domain().is_some();
+        if mux
+            && !self.spread()
+            && !self.separate_download
+            && !dns_resolvers
+            && !matches!(self.transport.as_str(), "tcp" | "spoof" | "multi")
+        {
             &self.fallbacks
         } else {
             &[]
@@ -399,6 +442,28 @@ impl PairRequest {
                 .tls_cert
                 .as_deref()
                 .is_some_and(|p| !crate::manage::lets_encrypt_path(p))
+    }
+
+    /// The socket options to write on a side, if there are any and its transport has them.
+    fn sockopt(&self, role: &str) -> Option<&SockoptConfig> {
+        let side = if role == "entry" {
+            &self.entry_sockopt
+        } else {
+            &self.exit_sockopt
+        };
+        let over_tcp = matches!(
+            self.transport.as_str(),
+            "tcp"
+                | "tcpmux"
+                | "ws"
+                | "wss"
+                | "grpc"
+                | "xhttp"
+                | "shadowtls"
+                | "auto"
+                | "multi"
+        );
+        side.as_ref().filter(|s| over_tcp && !s.is_empty())
     }
 
     /// The UDP flow limit to write on the entry side, if one was chosen.
@@ -446,6 +511,9 @@ impl PairRequest {
             || self.own_cert()
             || self.spread()
             || self.is_spoof()
+            || !self.smart_transports().is_empty()
+            || self.sockopt("entry").is_some()
+            || self.sockopt("exit").is_some()
             || !self.paths().is_empty()
             || self.separate_download
             || self.direct_download;
@@ -515,9 +583,13 @@ impl PairRequest {
         {
             bail!("old_agent_cert:{id}:{version}");
         }
-        // The spoof transport came with 1.0.0; both sides take part.
+        // The spoof transport came with 1.0.0; 1.5.0 added ranges/CIDRs, carrier
+        // protocols and separate `recv_port`/`peer_port`.
         if self.is_spoof() && !release_at_least(version, SPOOF_SINCE) {
             bail!("old_agent_spoof:{id}:{version}");
+        }
+        if self.needs_spoof_v2() && !release_at_least(version, SPOOF_V2_SINCE) {
+            bail!("old_agent_spoof_v2:{id}:{version}");
         }
         // httpupgrade and plain TLS (`tunnel.ws.mode`) came with 1.1.0, and both sides must
         // speak the same one: an older agent refuses the field.
@@ -551,12 +623,24 @@ impl PairRequest {
         if self.dns_domain().is_some() && !release_at_least(version, DNS_RESOLVERS_SINCE) {
             bail!("old_agent_dns_resolvers:{id}:{version}");
         }
+        // Both sides read the list of an auto tunnel's transports.
+        if !self.smart_transports().is_empty() && !release_at_least(version, SMART_SINCE) {
+            bail!("old_agent_smart:{id}:{version}");
+        }
         // Only the dialing side knows of the other addresses.
-        if id == self.acceptor_first()[1]
-            && !self.paths().is_empty()
-            && !release_at_least(version, PATHS_SINCE)
-        {
-            bail!("old_agent_paths:{id}:{version}");
+        if id == self.acceptor_first()[1] && !self.paths().is_empty() {
+            if self.transport == "auto" {
+                if !release_at_least(version, PATHS_SINCE) {
+                    bail!("old_agent_paths:{id}:{version}");
+                }
+            } else if !release_at_least(version, ANY_PATHS_SINCE) {
+                bail!("old_agent_backup:{id}:{version}");
+            }
+        }
+        // An older agent refuses a spec with socket options; each side reads only its own.
+        let role = if id == self.entry { "entry" } else { "exit" };
+        if self.sockopt(role).is_some() && !release_at_least(version, SOCKOPT_SINCE) {
+            bail!("old_agent_sockopt:{id}:{version}");
         }
         if self.separate_download && !release_at_least(version, SEPARATE_DOWNLOAD_SINCE) {
             bail!("old_agent_separate_download:{id}:{version}");
@@ -778,6 +862,17 @@ impl PairRequest {
         if self.spread() && self.transport != "auto" {
             bail!("spread_auto_only");
         }
+        let kinds = self.smart_transports();
+        let known = |k: &String| wormhole::config::AUTO_CHOICES.iter().any(|c| c.name() == k);
+        let twice = (1..kinds.len()).any(|i| kinds[..i].contains(&kinds[i]));
+        if twice || !kinds.iter().all(known) {
+            bail!("bad_smart");
+        }
+        for role in ["entry", "exit"] {
+            if self.sockopt(role).is_some_and(|s| s.validate().is_err()) {
+                bail!("bad_sockopt");
+            }
+        }
         self.validate_spoof()?;
         self.validate_multi()?;
         self.validate_dns()?;
@@ -901,11 +996,14 @@ impl PairRequest {
         Ok(())
     }
 
-    /// Checks a spoof tunnel's forged addresses before anything is written. The core
-    /// checks them too; this gives a panel error first. Each side needs at least one
-    /// forged source, and the listening side needs the peer's real address (it cannot be
-    /// learned from forged packets). Errors are codes the page translates.
+    /// Checks a spoof tunnel's forged addresses, carrier protocols and ports before
+    /// anything is written. The core checks them too; this gives a panel error first.
+    /// Each side needs at least one forged source (single IPv4, `A-B` range, CIDR, or
+    /// `spoof-scan` line), and the listening side needs the peer's real IPv4 address.
     fn validate_spoof(&self) -> Result<()> {
+        use wormhole::transport::paqet::ip_list::IpPool;
+        use wormhole::transport::paqet::packet::SpoofProto;
+
         if self.transport != "spoof" {
             if self.spoof.is_some() {
                 bail!("spoof_auto_only");
@@ -915,8 +1013,7 @@ impl PairRequest {
         let Some(pair) = &self.spoof else {
             bail!("spoof_needs_addresses");
         };
-        // The side that listens (the acceptor) and the one that dials.
-        let [acceptor_role, _] = if self.mode == "reverse" {
+        let [acceptor_role, dialer_role] = if self.mode == "reverse" {
             ["entry", "exit"]
         } else {
             ["exit", "entry"]
@@ -929,22 +1026,62 @@ impl PairRequest {
             if side.spoof_ip.is_some() && !side.spoof_ips.is_empty() {
                 bail!("spoof_one_source");
             }
-            for ip in side
-                .spoof_ips
-                .iter()
-                .chain(side.spoof_ip.iter())
-                .chain(side.peer_spoof_ip.iter())
-                .chain(side.peer_ip.iter())
-            {
-                if ip.parse::<std::net::Ipv4Addr>().is_err() {
+            let src_entries = side.spoof_ips.iter().chain(side.spoof_ip.iter());
+            if IpPool::parse_entries(src_entries).is_err() {
+                bail!("spoof_bad_ip");
+            }
+            if let Some(ref peer_spoof) = side.peer_spoof_ip {
+                if IpPool::parse_entries(std::iter::once(peer_spoof)).is_err() {
                     bail!("spoof_bad_ip");
                 }
             }
-            if side.port == Some(0) {
+            if let Some(ref peer_ip) = side.peer_ip {
+                if peer_ip.parse::<std::net::Ipv4Addr>().is_err() {
+                    bail!("spoof_bad_ip");
+                }
+            }
+            if side.port == Some(0) || side.recv_port == Some(0) || side.peer_port == Some(0) {
                 bail!("spoof_bad_port");
+            }
+            for proto in [&side.protocol, &side.send_protocol, &side.recv_protocol]
+                .into_iter()
+                .flatten()
+            {
+                if SpoofProto::parse(proto).is_none() {
+                    bail!("spoof_bad_protocol");
+                }
             }
             if role == acceptor_role && side.peer_ip.is_none() {
                 bail!("spoof_needs_peer_ip");
+            }
+        }
+        // Check that the entry side's spoof receive port does not collide with one of
+        // its own `[[forward]]` listeners of the same kernel protocol.
+        let parse_port = |addr: &str| {
+            addr.rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+        };
+        let entry_recv_port = if dialer_role == "entry" {
+            pair.entry.recv_port.or_else(|| parse_port(&self.dial))
+        } else {
+            parse_port(&self.listen)
+        };
+        let entry_kernel_proto = match pair.entry.effective_recv_proto() {
+            "icmp" | "icmpv6" => None,
+            "udp" => Some("udp"),
+            _ => Some("tcp"),
+        };
+        if let (Some(rp), Some(kp)) = (entry_recv_port, entry_kernel_proto) {
+            let collides = self.forwards.iter().any(|f| {
+                parse_port(&f.listen) == Some(rp)
+                    && if kp == "tcp" {
+                        f.protocol.contains("tcp") || f.protocol.is_empty()
+                    } else {
+                        f.protocol.contains("udp")
+                    }
+            });
+            if collides {
+                bail!("spoof_recv_port_conflict");
             }
         }
         Ok(())
@@ -966,6 +1103,9 @@ pub const SPREAD_SINCE: &str = "1.0.0";
 
 /// The first release with the `spoof` transport.
 pub const SPOOF_SINCE: &str = "1.0.0";
+/// The first release with `spoof` ranges/CIDRs, carrier protocols (`udp`, `icmp`,
+/// `icmpv6`, `tcp-ack`), and separate `recv_port`/`peer_port`.
+pub const SPOOF_V2_SINCE: &str = "1.5.0";
 
 /// The first release with the native Paqet transport: raw TCP, its own encrypted KCP wire
 /// and `[tunnel.kcp]` tuning on both sides.
@@ -1022,6 +1162,12 @@ pub const MULTI_SINCE: &str = "1.2.0";
 pub const DNS_RESOLVERS_SINCE: &str = "1.2.5";
 /// The first release whose `auto` takes more than one address to dial.
 pub const PATHS_SINCE: &str = "1.3.0";
+/// The first release where the other transports with mux take them too.
+pub const ANY_PATHS_SINCE: &str = "1.5.0";
+/// The first release where the transports of an `auto` tunnel can be chosen (and be QUIC/WSS).
+pub const SMART_SINCE: &str = "1.5.0";
+/// The first release whose agent writes `[tunnel.sockopt]`.
+pub const SOCKOPT_SINCE: &str = "1.5.0";
 /// The first release with `separate_download` and `direct_download`.
 pub const SEPARATE_DOWNLOAD_SINCE: &str = "1.4.0";
 pub const DIRECT_DOWNLOAD_SINCE: &str = "1.4.0";
@@ -1235,6 +1381,13 @@ impl Ops {
             .any(|o| o.kind == kind && o.state == "running")
     }
 
+    /// Whether an operation on tunnel `name` is running.
+    fn is_busy(&self, name: &str) -> bool {
+        self.lock()
+            .iter()
+            .any(|o| o.name == name && o.state == "running")
+    }
+
     pub fn get(&self, id: &str) -> Option<Op> {
         self.lock().iter().find(|o| o.id == id).cloned()
     }
@@ -1254,6 +1407,11 @@ fn place(hub: &Hub, name: &str) -> Result<Placement> {
         }
     }
     Ok(Placement { sides })
+}
+
+/// The servers a tunnel is on, each with its side of it.
+pub(crate) fn sides(hub: &Hub, name: &str) -> Result<Vec<(String, TunnelInfo)>> {
+    Ok(place(hub, name)?.sides)
 }
 
 fn fail_text(reply: &Ack) -> String {
@@ -1399,10 +1557,25 @@ pub fn create(hub: &Arc<Hub>, req: PairRequest) -> Result<String> {
 }
 
 /// [`create`] with a `paqet` tunnel's KCP tuning.
-pub fn create_with_kcp(
+pub fn create_with_kcp(hub: &Arc<Hub>, req: PairRequest, kcp: Option<KcpSpec>) -> Result<String> {
+    create_as(hub, req, kcp, None)
+}
+
+/// Starts making a tunnel that is the backup of tunnel `main` (`crate::standby`).
+pub(crate) fn create_backup(
+    hub: &Arc<Hub>,
+    req: PairRequest,
+    kcp: Option<KcpSpec>,
+    main: String,
+) -> Result<String> {
+    create_as(hub, req, kcp, Some(main))
+}
+
+fn create_as(
     hub: &Arc<Hub>,
     mut req: PairRequest,
     kcp: Option<KcpSpec>,
+    main: Option<String>,
 ) -> Result<String> {
     req.validate()?;
     validate_kcp(&req.transport, kcp.as_ref())?;
@@ -1414,7 +1587,20 @@ pub fn create_with_kcp(
     tokio::spawn(async move {
         // A link made for this tunnel goes again if the tunnel cannot be made.
         let mut made_link = None;
-        let outcome = run_create(&hub, &op, &req, kcp.as_ref(), &mut made_link).await;
+        let mut outcome = run_create(&hub, &op, &req, kcp.as_ref(), &mut made_link).await;
+        // Its main tunnel may have got another backup, or gone, in the meantime.
+        if let (Ok(()), Some(main)) = (&outcome, &main) {
+            let there = sides(&hub, main).is_ok_and(|s| !s.is_empty());
+            let linked = if there {
+                crate::standby::link(&hub.db, &req.name, main).map_err(|e| format!("{e:#}"))
+            } else {
+                Err("no_such_tunnel".to_owned())
+            };
+            if let Err(e) = linked {
+                let undone = undo(&hub, &req.acceptor_first(), &req.name).await;
+                outcome = Err((e, undone));
+            }
+        }
         match outcome {
             Ok(()) => hub.ops.finish(&op, None, None),
             Err((error, undone)) => {
@@ -1632,6 +1818,15 @@ pub fn edit_with_kcp(hub: &Arc<Hub>, mut req: PairRequest, kcp: Option<KcpSpec>)
     req.fit_paqet_listen(hub)?;
     let old = place(hub, &req.name)?.sides;
     let (_, moved) = moves(&old, &req);
+    // A tunnel and its backup on one entry server would fall together.
+    if let Some(other) = crate::standby::backup_of(&hub.db, &req.name)
+        .or_else(|| crate::standby::main_of(&hub.db, &req.name))
+    {
+        let clash = |(s, t): &(String, TunnelInfo)| s == &req.entry && t.role == "entry";
+        if moved && place(hub, &other)?.sides.iter().any(clash) {
+            bail!("backup_same_entry");
+        }
+    }
     if moved {
         for server in [&req.entry, &req.exit] {
             if !hub.is_online(server) {
@@ -1655,7 +1850,12 @@ pub fn edit_with_kcp(hub: &Arc<Hub>, mut req: PairRequest, kcp: Option<KcpSpec>)
         // A link made for this edit goes again if the edit cannot be made.
         let mut made_link = None;
         match run_edit(&hub, &op, &req, kcp.as_ref(), &mut made_link).await {
-            Ok(()) => hub.ops.finish(&op, None, None),
+            Ok(()) => {
+                // Its backup gets the same user ports. If that does not work the edit still
+                // stands: the step says so, and the tunnel's page can do it again.
+                let _ = crate::standby::follow(&hub, &op, &req.name).await;
+                hub.ops.finish(&op, None, None);
+            }
             Err((error, undone)) => {
                 if let Some(link) = made_link {
                     let _ = crate::netops::tear_down(&hub, &link).await;
@@ -1847,6 +2047,32 @@ async fn restore(
     all
 }
 
+/// Writes `new` over `old`, one side of a tunnel on `server` whose other side stays as it
+/// is (its token too), and restarts it; if that does not work, `old` is put back.
+pub(crate) async fn rewrite(hub: &Hub, server: &str, old: Spec, new: Spec) -> Result<(), String> {
+    let name = new.name.clone();
+    let check = Request::TunnelCheck { spec: new.clone() };
+    match hub.ask_as::<CheckReply>(server, &check).await {
+        Ok(c) if c.ok => {}
+        Ok(c) => return Err(describe(&c)),
+        Err(e) => return Err(format!("{e:#}")),
+    }
+    // A tunnel that was stopped stays stopped.
+    let running = sides(hub, &name)
+        .ok()
+        .and_then(|all| all.into_iter().find(|(s, _)| s == server))
+        .map_or(true, |(_, t)| t.active != Some(false));
+    put(hub, server, new).await?;
+    if running {
+        if let Err(e) = ctl(hub, server, &name, "restart").await {
+            let _ = put(hub, server, old).await;
+            let _ = ctl(hub, server, &name, "restart").await;
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 async fn expect_ack(hub: &Hub, server: &str, request: &Request) -> Result<(), String> {
     let r: Ack = hub
         .ask_as(server, request)
@@ -1933,7 +2159,7 @@ async fn run_control(hub: &Hub, op: &str, name: &str, action: &str) -> Result<()
     Ok(())
 }
 
-/// Stops and removes both sides.
+/// Stops and removes both sides, and the tunnel's backup if it has one.
 pub fn delete(hub: &Arc<Hub>, name: &str) -> Result<String> {
     if !valid_name(name) {
         bail!("bad_name");
@@ -1942,15 +2168,27 @@ pub fn delete(hub: &Arc<Hub>, name: &str) -> Result<String> {
     let hub = hub.clone();
     let (op, name) = (id.clone(), name.to_owned());
     tokio::spawn(async move {
-        let error = run_delete(&hub, &op, &name).await.err();
+        let backup = crate::standby::backup_of(&hub.db, &name);
+        let mut error = run_delete(&hub, &op, "look", &name).await.err();
+        if let (None, Some(backup)) = (&error, backup) {
+            error = if hub.ops.is_busy(&backup) {
+                Some("busy".into())
+            } else {
+                // One that is not there any more is gone, which is what was asked for.
+                run_delete(&hub, &op, "look_backup", &backup)
+                    .await
+                    .err()
+                    .filter(|e| e != "no_such_tunnel")
+            };
+        }
         hub.ops.finish(&op, error, None);
     });
     Ok(id)
 }
 
-async fn run_delete(hub: &Hub, op: &str, name: &str) -> Result<(), String> {
+async fn run_delete(hub: &Hub, op: &str, look: &str, name: &str) -> Result<(), String> {
     let ops = &hub.ops;
-    ops.run(op, "look");
+    ops.run(op, look);
     let mut sides = match place(hub, name) {
         Ok(p) if !p.sides.is_empty() => ordered(&p),
         Ok(_) => {
@@ -2002,6 +2240,7 @@ async fn run_delete(hub: &Hub, op: &str, name: &str) -> Result<(), String> {
             tracing::warn!(error = %e, tunnel = name, "could not remove the usage of a deleted tunnel");
         }
         let _ = crate::tunnel_meta::forget(&hub.db, name);
+        let _ = crate::standby::forget(&hub.db, name);
     }
     failed.map_or(Ok(()), Err)
 }
@@ -2153,6 +2392,29 @@ pub async fn speedtest_poll(
         .map_err(|_| anyhow::anyhow!("the server's answer was not understood"))
 }
 
+/// Whether the entry side of a tunnel can open a TCP connection to `host:port`.
+/// `old_agent`: its agent does not know the question.
+pub async fn reach(
+    hub: &Hub,
+    name: &str,
+    host: &str,
+    port: u16,
+) -> Result<crate::wire::ReachReply> {
+    let server = speedtest_server(hub, name)?;
+    let request = Request::TcpReach {
+        host: host.to_owned(),
+        port,
+    };
+    let raw = hub.ask(&server, &request).await?;
+    let reply: crate::wire::ReachReply = serde_json::from_slice(&raw)
+        .map_err(|_| anyhow::anyhow!("the server's answer was not understood"))?;
+    // How an agent answers a request it does not know.
+    if reply.error.as_deref() == Some("unknown request") {
+        bail!("old_agent");
+    }
+    Ok(reply)
+}
+
 pub async fn speedtest(
     hub: &Hub,
     name: &str,
@@ -2204,6 +2466,7 @@ mod tests {
                     listen: None,
                     remote: None,
                     fallback_remotes: Vec::new(),
+                    auto_transports: Vec::new(),
                     forwards: Vec::new(),
                     active: Some(true),
                     status: None,
@@ -2862,6 +3125,29 @@ mod tests {
             ..Default::default()
         };
         assert!(req("auto", None).needs_new_servers());
+        // The transports of an auto tunnel: both sides get them, and both must know them.
+        let mut smart = req("auto", None);
+        smart.auto_transports = vec!["tcpmux".into(), "quic".into()];
+        let (entry, exit) = smart.specs(None, None);
+        assert_eq!(entry.auto_transports, smart.auto_transports);
+        assert_eq!(exit.auto_transports, smart.auto_transports);
+        assert!(smart.validate().is_ok());
+        for id in ["a", "b"] {
+            assert!(smart.require_version(id, "1.5.0").is_ok());
+            assert_eq!(
+                smart.require_version(id, "1.4.0").unwrap_err().to_string(),
+                format!("old_agent_smart:{id}:1.4.0")
+            );
+        }
+        for bad in ["paqet", "tcpmux", "x"] {
+            let mut r = smart.clone();
+            r.auto_transports.push(bad.into());
+            assert_eq!(r.validate().unwrap_err().to_string(), "bad_smart", "{bad}");
+        }
+        // Another transport has none, and any version will do.
+        smart.transport = "kcp".into();
+        assert!(smart.specs(None, None).0.auto_transports.is_empty());
+        assert!(smart.require_version("a", "1.4.0").is_ok());
         let tuned = crate::wire::MuxSpec {
             connections: Some(4),
             ..Default::default()
@@ -3182,7 +3468,7 @@ mod tests {
     }
 
     #[test]
-    fn the_other_addresses_go_to_the_dialing_side_of_auto_only() {
+    fn the_other_addresses_go_to_the_dialing_side() {
         let req = |transport: &str, listen: &str, others: &[&str]| PairRequest {
             name: "t".into(),
             entry: "a".into(),
@@ -3208,10 +3494,40 @@ mod tests {
             r.require_version("b", "1.2.5").unwrap_err().to_string(),
             "old_agent_paths:b:1.2.5"
         );
-        // Another transport has one address, and needs nothing new.
-        let r = req("kcp", "0.0.0.0:3080", &v4);
-        assert!(r.specs(None, None).1.fallback_remotes.is_empty());
-        assert!(r.require_version("b", "1.2.5").is_ok());
+        // The other transports with mux take them from 1.5.0.
+        for transport in [
+            "tcpmux",
+            "ws",
+            "wss",
+            "quic",
+            "kcp",
+            "paqet",
+            "icmp",
+            "dns",
+            "grpc",
+            "xhttp",
+            "shadowtls",
+        ] {
+            let r = req(transport, "0.0.0.0:3080", &v4);
+            r.validate().unwrap();
+            assert_eq!(r.specs(None, None).1.fallback_remotes, v4, "{transport}");
+            assert!(r.require_version("a", "1.4.0").is_ok(), "{transport}");
+            assert!(r.require_version("b", "1.5.0").is_ok(), "{transport}");
+            assert_eq!(
+                r.require_version("b", "1.4.0").unwrap_err().to_string(),
+                "old_agent_backup:b:1.4.0"
+            );
+        }
+        // A tunnel without mux (or multi/spoof) has one address and needs nothing new.
+        let mut no_mux = req("kcp", "0.0.0.0:3080", &v4);
+        no_mux.mux = Some(crate::wire::MuxSpec {
+            enabled: Some(false),
+            ..Default::default()
+        });
+        for r in [req("tcp", "0.0.0.0:3080", &v4), no_mux] {
+            assert!(r.specs(None, None).1.fallback_remotes.is_empty());
+            assert!(r.require_version("b", "1.4.0").is_ok());
+        }
 
         let why = |listen: &str, others: &[&str]| {
             req("auto", listen, others)
@@ -3233,6 +3549,36 @@ mod tests {
         assert_eq!(why("0.0.0.0:3080", &v6).as_deref(), listen);
         assert_eq!(why("[::]:3080", &v6), None);
         assert_eq!(why("10.77.0.1:3080", &v4).as_deref(), listen);
+    }
+
+    #[test]
+    fn socket_options_go_to_their_own_side_and_need_the_release_that_writes_them() {
+        let req: PairRequest = serde_json::from_str(
+            r#"{"name":"t","entry":"a","exit":"b","mode":"reverse","transport":"tcpmux",
+                "listen":"0.0.0.0:3080","dial":"192.0.2.1:3080",
+                "entry_sockopt":{"mss":1360,"interface":"eth1"},"exit_sockopt":{}}"#,
+        )
+        .unwrap();
+        req.validate().unwrap();
+        let (entry, exit) = req.specs(None, None);
+        assert_eq!(entry.sockopt.unwrap().interface.as_deref(), Some("eth1"));
+        assert_eq!(exit.sockopt, None, "an empty table is none");
+        // Only the side that has them must know them.
+        let why = |v: &str| req.require_version("a", v).err().map(|e| e.to_string());
+        assert_eq!(why("1.4.0").as_deref(), Some("old_agent_sockopt:a:1.4.0"));
+        assert_eq!(why("1.5.0-beta.1"), None);
+        assert_eq!(why("1.5.0"), None);
+        assert!(req.require_version("b", "1.4.0").is_ok());
+        // Another transport gets none of it, wherever it runs.
+        let kcp = PairRequest {
+            transport: "kcp".into(),
+            ..req.clone()
+        };
+        assert_eq!(kcp.specs(None, None).0.sockopt, None);
+        assert!(kcp.require_version("a", "1.4.0").is_ok());
+        let mut bad = req.clone();
+        bad.entry_sockopt.as_mut().unwrap().mss = Some(10);
+        assert_eq!(bad.validate().unwrap_err().to_string(), "bad_sockopt");
     }
 
     #[test]
@@ -3274,5 +3620,77 @@ mod tests {
         );
         assert!(req.require_version("a", "1.4.0").is_ok());
         assert!(req.require_version("b", "1.4.0").is_ok());
+    }
+
+    #[test]
+    fn spoof_v2_validates_ranges_protocols_ports_and_versions() {
+        let legacy = PairRequest {
+            name: "sp".into(),
+            entry: "a".into(),
+            exit: "b".into(),
+            mode: "direct".into(),
+            transport: "spoof".into(),
+            listen: "0.0.0.0:443".into(),
+            dial: "203.0.113.2:443".into(),
+            spoof: Some(SpoofPair {
+                entry: crate::wire::SpoofSpec {
+                    spoof_ip: Some("5.6.7.8".into()),
+                    peer_ip: Some("203.0.113.2".into()),
+                    ..Default::default()
+                },
+                exit: crate::wire::SpoofSpec {
+                    spoof_ip: Some("9.10.11.12".into()),
+                    peer_ip: Some("198.51.100.1".into()),
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        };
+        legacy.validate().unwrap();
+        assert!(!legacy.needs_spoof_v2());
+        assert!(legacy.require_version("a", "1.0.0").is_ok());
+
+        // Forwarding TCP 443 on entry while entry also receives spoof TCP on 443 collides
+        // unless `recv_port` (or a non-TCP receive carrier) moves spoof off TCP 443.
+        let mut colliding = legacy.clone();
+        colliding.forwards = vec![ForwardInfo {
+            listen: "0.0.0.0:443".into(),
+            target: "127.0.0.1:443".into(),
+            protocol: "tcp".into(),
+        }];
+        assert_eq!(
+            colliding.validate().unwrap_err().to_string(),
+            "spoof_recv_port_conflict"
+        );
+
+        let mut v2 = colliding.clone();
+        if let Some(ref mut sp) = v2.spoof {
+            sp.entry.spoof_ip = None;
+            sp.entry.spoof_ips = vec!["5.6.7.0/24".into(), "10.20.30.1-10.20.30.50".into()];
+            sp.entry.send_protocol = Some("tcp".into());
+            sp.entry.recv_protocol = Some("icmpv6".into());
+            sp.entry.recv_port = Some(35001);
+            sp.exit.spoof_ip = Some("9.10.11.0/28".into());
+            sp.exit.send_protocol = Some("icmpv6".into());
+            sp.exit.recv_protocol = Some("tcp".into());
+            sp.exit.peer_port = Some(35001);
+        }
+        v2.validate().unwrap();
+        assert!(v2.needs_spoof_v2());
+        assert_eq!(
+            v2.require_version("a", "1.4.0").unwrap_err().to_string(),
+            "old_agent_spoof_v2:a:1.4.0"
+        );
+        assert!(v2.require_version("a", "1.5.0").is_ok());
+        assert!(v2.require_version("b", "1.5.0").is_ok());
+
+        let mut bad_proto = v2.clone();
+        if let Some(ref mut sp) = bad_proto.spoof {
+            sp.entry.send_protocol = Some("sctp".into());
+        }
+        assert_eq!(
+            bad_proto.validate().unwrap_err().to_string(),
+            "spoof_bad_protocol"
+        );
     }
 }

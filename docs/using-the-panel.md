@@ -38,12 +38,13 @@ Open **Tunnels**, then **New tunnel**. The wizard asks five short things and exp
 |---|---|
 | **Servers** | the *entry* (where your users connect) and the *exit* (which reaches the real services); the name is made from the two, change it if you like |
 | **Transport** | the direction, *reverse* (the exit dials the entry; the exit opens no port) or *direct*; the transport; the profile |
-| **Address** | the port the accepting side listens on, and the address the other side reaches it at (with *smart*, up to four ordered addresses so the tunnel fails over automatically) |
+| **Address** | the port the accepting side listens on, and the address the other side reaches it at (**Add a backup address** makes it a list of up to four ordered addresses: IPv4, IPv6, or a private network; [how it moves between them](transports.md#more-than-one-address)) |
 | **Ports** | what the entry opens for your users: `443, 8080-8090, 2053=53`, TCP, UDP or both, with one-click chips for common [VPNs](vpn.md) |
 | **Build** | a review, then the panel builds both sides and shows every step |
 
 What most tunnels never change waits under **More options** at the foot of a step, with a line
-that says what is set there now: the encryption, sealed QUIC (on by default), mux and its settings
+that says what is set there now: the encryption, sealed QUIC (on by default), mux and its settings,
+and [TCP socket options](configuration.md#tunnelsockopt)
 on *Transport*; the WebSocket path and Host, the TLS server name and idle connections on
 *Address*; a limit of connections per user address, UDP clients per port and *Real user IPs
 (PROXY protocol)* so Xray sees each user's address (only with `acceptProxyProtocol` on in Xray,
@@ -141,9 +142,14 @@ Open the tunnel, then:
   new pair does not connect, nothing changes. A side on a server that is offline can be moved this
   way too, to bring the tunnel back on another server. A move gives both sides a new token, and its
   new servers need Wormhole 1.0.0 or newer.
+- **Backup server:** a second entry server to the same exit, always connected, for when the first one
+  goes away. Give your users both addresses ([details](panel.md#a-backup-server)).
 - **Start, stop, restart:** stopping also keeps it stopped at boot.
-- **Speed test:** measures download, upload, latency under load and UDP through the tunnel, for
-  the seconds you choose.
+- **Speed test:** finds the most download and upload the tunnel carries, with latency under load
+  and UDP, in about 40 seconds.
+- **Half tunnel:** for XHTTP users, makes links that upload through the tunnel and download
+  straight from the exit server, so the entry server's traffic is spared
+  ([when it fits](direct-download.md)).
 - **New token:** replaces the secret on both sides.
 - **Auto restart:** restarts the tunnel by itself, every so many minutes, hours or days or every
   day at a time. The same on a server's card restarts all its running tunnels

@@ -314,6 +314,7 @@ textarea:focus-visible {
 .paths .arr-row { min-height: 56px; }
 .paths .arr-name { font-weight: 500; }
 .paths .addr-chips { margin-top: 0; }
+.add-path { display: grid; justify-items: start; gap: var(--sp-2); }
 .paths-add { display: flex; gap: var(--sp-2); max-width: 420px; }
 .paths-add .text { flex: 1; min-width: 0; }
 .paths-add .btn { flex: none; min-height: 44px; }

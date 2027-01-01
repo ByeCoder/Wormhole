@@ -1,13 +1,15 @@
 //! `transport = "auto"` (*smart* in the panel): one tunnel that keeps working when a network
 //! stalls one way of getting through.
 //!
-//! The accepting side listens on all of [`KINDS`] at once: `tcpmux` on TCP port P, `kcp` on
-//! UDP port P and `ws` on TCP port P+1. The dialing side has a list of *ways* to try: every
-//! address of the other side (`tunnel.remote`, then `tunnel.fallback_remotes`, in the
-//! user's order) over each of the transports. It
+//! The accepting side listens for all of the tunnel's transports at once
+//! (`tunnel.auto_transports`, else [`KINDS`]): `tcpmux` on TCP port P, `kcp` on UDP port P,
+//! `ws` on TCP port P+1, `quic` (always sealed) on UDP port P+1 and `wss` on TCP port P+2. The
+//! dialing side has a list of *ways* to try: every address of the other side (`tunnel.remote`,
+//! then `tunnel.fallback_remotes`, in the user's order) over each of the transports. It
 //!
 //! * starts with the way in use, and starts the next one too when that does not get through
-//!   in [`Timing::stagger`]; the first to connect is used;
+//!   in [`Timing::stagger`]; the first to connect is used (after giving better in-flight ways
+//!   [`Timing::patience`]);
 //! * leaves a way whose sessions come up and drop again soon after ([`Timing::short`]) twice
 //!   in a row, for [`Timing::rest`], longer each time;
 //! * goes back to a better way (one earlier in the list) once a session over it has held for
@@ -16,31 +18,53 @@
 //!
 //! Auto always multiplexes, and pings faster than the other transports, so a link that goes
 //! quiet is noticed in a few seconds.
+//!
+//! A tunnel with one transport of its own can have more than one address too: its ways are
+//! then that transport on each address, and everything above holds for them.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout, Instant};
 use tracing::{debug, info, warn};
 
 use crate::channel::{self, Link};
-use crate::config::{TransportKind, Tuning, WsConfig};
+use crate::config::{Config, TlsConfig, TransportKind, Tuning, WsConfig, WsMode};
 use crate::crypto::Crypto;
+use crate::mux::{MuxSession, SessionConfig, Side};
+#[cfg(feature = "quic")]
+use crate::session::quic::{accept_sessions, QuicSession};
 use crate::session::{Session, Via};
+#[cfg(feature = "quic")]
+use crate::stats::Peer;
+#[cfg(feature = "quic")]
+use crate::transport::quic::{QuicDialer, QuicListener, QuicSettings};
 use crate::transport::{Dialer, Listener, Settings};
 
-/// The transports `auto` uses, in the order a dialing side tries them. Paqet is
-/// deliberately absent: it needs root or CAP_NET_RAW and host firewall rules, so it is
-/// never entered by automatic fallback.
+/// The transports `auto` uses when `tunnel.auto_transports` does not say, in the order a
+/// dialing side tries them.
 pub const KINDS: [TransportKind; 3] =
     [TransportKind::Tcpmux, TransportKind::Kcp, TransportKind::Ws];
 
-/// Seconds between mux pings of an `auto` tunnel (a silent peer is dead after twice that).
+/// The transports `tunnel.auto_transports` can name. Paqet and spoof are deliberately absent:
+/// they need root or CAP_NET_RAW and host firewall rules, so they are never entered by
+/// automatic fallback.
+pub const CHOICES: [TransportKind; 5] = [
+    TransportKind::Tcpmux,
+    TransportKind::Kcp,
+    TransportKind::Ws,
+    TransportKind::Quic,
+    TransportKind::Wss,
+];
+
+/// Seconds between mux pings of a tunnel with several ways.
 pub const PING_SECS: u64 = 2;
 
 /// How many addresses `tunnel.fallback_remotes` may have.
@@ -57,6 +81,9 @@ struct Timing {
     attempt: Duration,
     /// How long a way is waited for before the next one is tried beside it.
     stagger: Duration,
+    /// How long after its start a way can still win over one that is less preferred and got
+    /// through sooner.
+    patience: Duration,
     /// A session that ends sooner than this counts against its way.
     short: Duration,
     /// How long a way is left alone, the first time; doubled each time after that.
@@ -70,7 +97,8 @@ struct Timing {
 
 const TIMING: Timing = Timing {
     attempt: Duration::from_secs(4),
-    stagger: Duration::from_secs(2),
+    stagger: Duration::from_secs(1),
+    patience: Duration::from_secs(2),
     short: Duration::from_secs(60),
     rest: Duration::from_secs(10 * 60),
     rest_max: Duration::from_secs(2 * 60 * 60),
@@ -78,39 +106,10 @@ const TIMING: Timing = Timing {
     hold: Duration::from_secs(30),
 };
 
-/// `mux.spread`: sessions to keep over each transport when the tunnel wants `total`
-/// (`mux.connections`): the total shared out, rounded up, and at least one each, so a
-/// spread tunnel keeps about as many sessions as a plain one.
-pub fn spread_connections(total: usize) -> usize {
-    total.div_ceil(KINDS.len()).max(1)
-}
-
-/// The dialers a tunnel keeps sessions with: the one of a plain or `auto` tunnel, or with
-/// `spread`, one per auto transport. Each comes with how many sessions it keeps.
-pub fn dialers(
-    base: &Settings,
-    token: &str,
-    remotes: &[&str],
-    tuning: &Tuning,
-    auto: bool,
-    spread: bool,
-    connections: usize,
-) -> io::Result<Vec<(Arc<Dial>, usize)>> {
-    let first = remotes.first().copied().unwrap_or_default();
-    Ok(if auto && spread {
-        let each = spread_connections(connections);
-        Dial::spread(base, token, first, tuning)?
-            .into_iter()
-            .map(|d| (Arc::new(d), each))
-            .collect()
-    } else if auto {
-        vec![(
-            Arc::new(Dial::auto(base, token, remotes, tuning)?),
-            connections,
-        )]
-    } else {
-        vec![(Arc::new(Dial::one(base, first, tuning)?), connections)]
-    })
+/// `mux.spread`: sessions to keep over each chosen auto transport when the tunnel wants
+/// `total` (`mux.connections`), keeping at least two per transport whenever `total >= 2`.
+pub fn spread_connections(total: usize, kinds: usize) -> usize {
+    crate::multi::connections_each(total, kinds)
 }
 
 /// The WebSocket path: made from the token, so both ends know it and a scanner does not.
@@ -123,63 +122,265 @@ fn ws_path(token: &str) -> String {
 fn settings_for(base: &Settings, kind: TransportKind, token: &str) -> Settings {
     let mut settings = base.clone();
     settings.kind = kind;
-    settings.tls = None;
-    settings.ws = (kind == TransportKind::Ws).then(|| WsConfig {
+    // The peers prove themselves with the token inside the TLS connection, so any certificate
+    // will do: the listening side makes one.
+    let wss = kind == TransportKind::Wss;
+    settings.own_cert = wss;
+    settings.tls = wss.then_some(TlsConfig {
+        cert: None,
+        key: None,
+        sni: None,
+        pin_sha256: None,
+        insecure: true,
+    });
+    settings.ws = matches!(kind, TransportKind::Ws | TransportKind::Wss).then(|| WsConfig {
         path: ws_path(token),
         host: None,
         user_agent: None,
         headers: Default::default(),
         early_data: false,
-        mode: crate::config::WsMode::Websocket,
+        mode: WsMode::Websocket,
     });
     settings
 }
 
-/// The address `kind` uses when the tunnel's is `addr`: `ws` is on the next port, the
-/// others on the port itself (TCP and UDP).
-pub fn addr_for(kind: TransportKind, addr: &str) -> io::Result<String> {
-    if kind == TransportKind::Ws {
-        crate::link::next_port(addr)
-    } else {
-        Ok(addr.to_owned())
+/// How far from the tunnel's port the one of `kind` is: `tcpmux` (TCP) and `kcp` (UDP) are
+/// on the port itself, `ws` (TCP) and `quic` (UDP) on the next, `wss` on the one after.
+pub fn port_offset(kind: TransportKind) -> u16 {
+    match kind {
+        TransportKind::Ws | TransportKind::Quic => 1,
+        TransportKind::Wss => 2,
+        _ => 0,
     }
 }
 
-/// Listens for each of [`KINDS`]. Only `tcpmux` has to work: a port that is taken for the
-/// others is said and left out.
-pub async fn bind_all(
-    base: &Settings,
-    token: &str,
-    addr: &str,
-    tuning: &Tuning,
-) -> Result<Vec<(&'static str, Listener)>> {
-    let mut listeners = Vec::new();
-    for kind in KINDS {
-        let at = addr_for(kind, addr)?;
-        let settings = settings_for(base, kind, token);
-        match Listener::bind(&settings, &at, tuning).await {
-            Ok(listener) => {
-                info!(transport = kind.name(), addr = %at, "auto: listening");
-                listeners.push((kind.name(), listener));
-            }
-            Err(e) if kind == KINDS[0] => {
-                return Err(e)
-                    .with_context(|| format!("failed to listen for tunnel connections on {at}"))
-            }
-            Err(e) => {
-                warn!(transport = kind.name(), addr = %at, error = %e, "auto: cannot listen, this transport is left out")
-            }
+/// The address `kind` uses when the tunnel's is `addr`.
+pub fn addr_for(kind: TransportKind, addr: &str) -> io::Result<String> {
+    (0..port_offset(kind)).try_fold(addr.to_owned(), |at, _| crate::link::next_port(&at))
+}
+
+/// What a multiplexed tunnel connects or listens with: its transports, its keys, and how the
+/// sessions over them are made.
+pub struct Plan {
+    settings: Settings,
+    /// The transports of an `auto` tunnel, in the order they are tried.
+    kinds: Vec<TransportKind>,
+    token: String,
+    #[cfg(feature = "quic")]
+    quic: Option<QuicPlan>,
+    tuning: Tuning,
+    crypto: Crypto,
+    side: Side,
+    sessions: SessionConfig,
+}
+
+#[cfg(feature = "quic")]
+struct QuicPlan {
+    settings: QuicSettings,
+    sni: Option<String>,
+}
+
+/// Something the accepting side listens with.
+pub enum Door {
+    Stream(Listener),
+    #[cfg(feature = "quic")]
+    Quic(QuicListener),
+}
+
+impl Door {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Stream(l) => l.local_addr(),
+            #[cfg(feature = "quic")]
+            Self::Quic(l) => l.local_addr(),
         }
     }
-    Ok(listeners)
+}
+
+/// A connection that is up and authenticated, before it is a session.
+enum Opened {
+    Link(Link),
+    #[cfg(feature = "quic")]
+    Quic(quinn::Connection),
+}
+
+impl Plan {
+    pub fn new(config: &Config, crypto: &Crypto, side: Side) -> Result<Self> {
+        let (tuning, mux) = (config.tuning(), config.mux());
+        let kinds = config.auto_transports().to_vec();
+        #[cfg(feature = "quic")]
+        let quic = {
+            let auto = config.tunnel.transport == TransportKind::Auto;
+            let used = match config.tunnel.transport {
+                TransportKind::Auto => kinds.contains(&TransportKind::Quic),
+                kind => kind == TransportKind::Quic,
+            };
+            let mut quic = config.tunnel.quic.clone().unwrap_or_default();
+            // Nobody chooses it for `auto`: sealed, it gets through where QUIC is filtered.
+            quic.obfs |= auto;
+            used.then(|| -> io::Result<_> {
+                Ok(QuicPlan {
+                    settings: QuicSettings::new(crypto.psk(), &quic, &mux, &tuning)?,
+                    sni: quic.sni.clone(),
+                })
+            })
+            .transpose()?
+        };
+        Ok(Self {
+            settings: Settings::new(&config.tunnel, config.kcp()),
+            kinds,
+            token: config.tunnel.token.clone(),
+            #[cfg(feature = "quic")]
+            quic,
+            tuning,
+            crypto: crypto.clone(),
+            side,
+            sessions: SessionConfig::new(&mux),
+        })
+    }
+
+    /// Listens for the tunnel's transport, or for each of an `auto` tunnel's, with the
+    /// transport's name (empty for the one of its own). `tcpmux` of `auto` has to work, and
+    /// at least one: a port that is taken for the others is said and left out.
+    pub async fn listen(&self, addr: &str) -> Result<Vec<(&'static str, Door)>> {
+        let failed = |at: &str| format!("failed to listen for tunnel connections on {at}");
+        if self.settings.kind != TransportKind::Auto {
+            let door = self.bind(self.settings.kind, addr).await;
+            return Ok(vec![("", door.with_context(|| failed(addr))?)]);
+        }
+        let mut doors = Vec::new();
+        for &kind in &self.kinds {
+            let at = addr_for(kind, addr)?;
+            match self.bind(kind, &at).await {
+                Ok(door) => {
+                    info!(transport = kind.name(), addr = %at, "auto: listening");
+                    doors.push((kind.name(), door));
+                }
+                Err(e) if kind == TransportKind::Tcpmux || self.kinds.len() == 1 => {
+                    return Err(e).with_context(|| failed(&at))
+                }
+                Err(e) => {
+                    warn!(
+                        transport = kind.name(),
+                        addr = %at,
+                        error = %e,
+                        "auto: cannot listen, this transport is left out"
+                    )
+                }
+            }
+        }
+        if doors.is_empty() {
+            bail!("{}: every port is taken", failed(addr));
+        }
+        Ok(doors)
+    }
+
+    /// Listens for one named `multi` member on `addr`.
+    pub async fn listen_member(&self, addr: &str) -> Result<Door> {
+        let kind = self.settings.kind;
+        self.bind(kind, addr)
+            .await
+            .with_context(|| format!("multi: failed to listen for {} on {addr}", kind.name()))
+    }
+
+    /// The settings `kind` has in this tunnel.
+    fn settings_of(&self, kind: TransportKind) -> Settings {
+        if self.settings.kind == TransportKind::Auto {
+            settings_for(&self.settings, kind, &self.token)
+        } else {
+            self.settings.clone()
+        }
+    }
+
+    async fn bind(&self, kind: TransportKind, at: &str) -> io::Result<Door> {
+        #[cfg(feature = "quic")]
+        if let (TransportKind::Quic, Some(quic)) = (kind, &self.quic) {
+            return QuicListener::bind(at, &quic.settings).await.map(Door::Quic);
+        }
+        Listener::bind(&self.settings_of(kind), at, &self.tuning)
+            .await
+            .map(Door::Stream)
+    }
+
+    fn dialer(&self, kind: TransportKind, at: &str) -> io::Result<WayDialer> {
+        #[cfg(feature = "quic")]
+        if let (TransportKind::Quic, Some(quic)) = (kind, &self.quic) {
+            let dialer = QuicDialer::new(at, quic.sni.as_deref(), &quic.settings)?;
+            return Ok(WayDialer::Quic(Box::new(dialer)));
+        }
+        Dialer::new(&self.settings_of(kind), at, &self.tuning).map(WayDialer::Stream)
+    }
+
+    /// The session over a connection, either side; `via` for a tunnel that has several ways.
+    fn session(&self, opened: Opened, via: Option<Via>) -> Session {
+        let session = match opened {
+            Opened::Link(link) => {
+                Session::Kmux(MuxSession::over(link, self.side, self.sessions.clone()))
+            }
+            #[cfg(feature = "quic")]
+            Opened::Quic(conn) => Session::Quic(QuicSession::new(
+                conn,
+                &self.sessions,
+                self.tuning.handshake_timeout,
+            )),
+        };
+        if let Some(via) = via {
+            session.set_via(via);
+        }
+        session
+    }
+
+    /// The session over a link the accepting side took at the door of `via`.
+    pub fn accepted(&self, link: Link, via: &'static str) -> Session {
+        let via = (!via.is_empty()).then(|| Via::accepted(via));
+        self.session(Opened::Link(link), via)
+    }
+
+    /// Takes the QUIC connections at a door for as long as it is open; each becomes a
+    /// session for `on_session`.
+    #[cfg(feature = "quic")]
+    pub async fn accept_quic(
+        &self,
+        door: QuicListener,
+        via: &'static str,
+        link: Arc<Peer>,
+        on_session: impl Fn(Session, SocketAddr) + Send + Sync + 'static,
+    ) {
+        let open_timeout = self.tuning.handshake_timeout;
+        let on_session = move |session: QuicSession, peer| {
+            let session = Session::Quic(session);
+            if !via.is_empty() {
+                session.set_via(Via::accepted(via));
+            }
+            on_session(session, peer);
+        };
+        accept_sessions(door, self.sessions.clone(), open_timeout, link, on_session).await;
+    }
+}
+
+/// Dials over one transport to one address.
+pub enum WayDialer {
+    Stream(Dialer),
+    #[cfg(feature = "quic")]
+    Quic(Box<QuicDialer>),
+}
+
+impl WayDialer {
+    async fn connect(&self, crypto: &Crypto) -> io::Result<Opened> {
+        match self {
+            Self::Stream(d) => channel::connect(d, crypto, &[]).await.map(Opened::Link),
+            #[cfg(feature = "quic")]
+            Self::Quic(d) => d.connect().await.map(Opened::Quic),
+        }
+    }
 }
 
 /// One way to the other side: an address of it over one transport.
 struct Way {
     kind: TransportKind,
-    /// The address as it is in the config (without `ws`'s next port).
+    /// The address as it is in the config (without the next port some transports use).
     remote: Arc<str>,
-    dialer: Dialer,
+    dialer: WayDialer,
 }
 
 impl Way {
@@ -213,8 +414,9 @@ struct State {
     live: Vec<(usize, Instant, Arc<Session>)>,
 }
 
-/// The dialing side of an `auto` tunnel (see the module's description).
+/// The dialing side of a tunnel with several ways (see the module's description).
 pub struct Ways {
+    plan: Arc<Plan>,
     ways: Vec<Arc<Way>>,
     state: Mutex<State>,
     /// Counts the moves back to a better way: every session is then made again over it.
@@ -246,68 +448,114 @@ impl Ways {
         if state.current != at {
             (state.current, state.since) = (at, Instant::now());
             let Via { transport, remote } = self.ways[at].via();
-            info!(transport, %remote, "auto: now using this way");
+            info!(transport, %remote, "now using this way");
         }
     }
 
-    async fn connect(&self, crypto: &Crypto, wait: Duration) -> io::Result<(Link, Via)> {
+    /// The order the ways of `wanted` (best first) are started in: the first one, then one
+    /// transport on every address before the next transport, so another address gets its turn
+    /// soon when the first one is dead for all of them.
+    fn starts(&self, wanted: &[usize]) -> VecDeque<usize> {
+        let kinds = self
+            .ways
+            .iter()
+            .take_while(|w| w.remote == self.ways[0].remote);
+        let kinds = kinds.count();
+        let state = self.lock();
+        let now = Instant::now();
+        let mut starts: Vec<usize> = (0..wanted.len()).collect();
+        starts.sort_by_key(|rank| {
+            let at = wanted[*rank];
+            let resting = state.records[at].resting.is_some_and(|until| until > now);
+            (*rank != 0, resting, at % kinds, at)
+        });
+        starts.into()
+    }
+
+    /// Connects over the best way that gets through. They are started one after another; when
+    /// one gets through, the better ones that had no time yet get it ([`Timing::patience`]),
+    /// all at once, before it is taken.
+    async fn connect(&self, wait: Duration) -> io::Result<Session> {
         // However many ways there are, the last one gets its turn too.
         let turns = u32::try_from(self.ways.len()).unwrap_or(u32::MAX);
         let all = self.timing.stagger.saturating_mul(turns) + self.timing.attempt;
         let deadline = Instant::now() + wait.max(all);
-        let mut waiting = self.order().into_iter();
-        let mut tries = JoinSet::new();
-        let mut last = None;
+        // From here on a way is its place in `wanted`.
+        let wanted = self.order();
+        let mut starts = self.starts(&wanted);
+        let mut started: Vec<Option<Instant>> = vec![None; wanted.len()];
+        let mut failed = vec![false; wanted.len()];
         // Dropped on return, the set ends the tries that are still going.
+        let mut tries = JoinSet::new();
+        let mut best: Option<(usize, Opened)> = None;
+        let mut last = None;
+        let mut next_start = Instant::now();
         loop {
-            let more = match waiting.next() {
-                Some(at) => {
-                    let (way, crypto) = (self.ways[at].clone(), crypto.clone());
-                    let limit = self.timing.attempt;
-                    tries.spawn(async move {
-                        let done = timeout(limit, channel::connect(&way.dialer, &crypto, &[]))
-                            .await
-                            .unwrap_or_else(|_| {
-                                Err(io::Error::new(
-                                    io::ErrorKind::TimedOut,
-                                    format!("{} handshake timed out", way.kind.name()),
-                                ))
-                            });
-                        (at, done)
-                    });
-                    true
-                }
-                None => false,
-            };
-            if !more && tries.is_empty() {
-                return Err(last.unwrap_or_else(|| io::Error::other("no way to try")));
+            let now = Instant::now();
+            // Once one got through only the better ones are of interest, and they start now.
+            let limit = best.as_ref().map_or(wanted.len(), |(rank, _)| *rank);
+            starts.retain(|rank| *rank < limit);
+            // With nothing under way there is nothing to wait for either.
+            while !starts.is_empty() && (best.is_some() || now >= next_start || tries.is_empty()) {
+                let rank = starts.pop_front().expect("not empty");
+                let way = self.ways[wanted[rank]].clone();
+                let (crypto, limit) = (self.plan.crypto.clone(), self.timing.attempt);
+                tries.spawn(async move {
+                    let done = timeout(limit, way.dialer.connect(&crypto))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("{} handshake timed out", way.kind.name()),
+                            ))
+                        });
+                    (rank, done)
+                });
+                started[rank] = Some(now);
+                next_start = now + self.timing.stagger;
             }
-            let next = async {
-                if more {
-                    sleep(self.timing.stagger).await
-                } else {
-                    std::future::pending().await
+            let until = if let Some((rank, _)) = &best {
+                // Until the last of the better ones had its time.
+                let open = (0..*rank)
+                    .filter(|r| !failed[*r])
+                    .filter_map(|r| started[r]);
+                let until = open.max().map(|at| at + self.timing.patience);
+                match until.filter(|until| *until > now) {
+                    Some(until) => until,
+                    None => {
+                        let (rank, opened) = best.take().expect("checked");
+                        let at = wanted[rank];
+                        self.use_way(at);
+                        return Ok(self.plan.session(opened, Some(self.ways[at].via())));
+                    }
                 }
+            } else if now >= deadline {
+                return Err(last.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "handshake timed out")
+                }));
+            } else if tries.is_empty() {
+                return Err(last.unwrap_or_else(|| io::Error::other("no way to try")));
+            } else if starts.is_empty() {
+                deadline
+            } else {
+                next_start.min(deadline)
             };
             tokio::select! {
                 Some(done) = tries.join_next() => match done {
-                    Ok((at, Ok(link))) => {
-                        self.use_way(at);
-                        return Ok((link, self.ways[at].via()));
+                    Ok((rank, Ok(opened))) => {
+                        if best.as_ref().map_or(true, |(other, _)| rank < *other) {
+                            best = Some((rank, opened));
+                        }
                     }
-                    Ok((at, Err(e))) => {
-                        let Via { transport, remote } = self.ways[at].via();
-                        debug!(transport, %remote, error = %e, "auto: could not connect");
+                    Ok((rank, Err(e))) => {
+                        failed[rank] = true;
+                        let Via { transport, remote } = self.ways[wanted[rank]].via();
+                        debug!(transport, %remote, error = %e, "could not connect over this way");
                         last = Some(e);
                     }
                     Err(e) => last = Some(io::Error::other(e)),
                 },
-                () = next => {}
-                () = tokio::time::sleep_until(deadline) => {
-                    return Err(last.unwrap_or_else(|| {
-                        io::Error::new(io::ErrorKind::TimedOut, "handshake timed out")
-                    }));
-                }
+                () = tokio::time::sleep_until(until) => {}
             }
         }
     }
@@ -379,7 +627,7 @@ impl Ways {
         let Via { transport, remote } = self.ways[at].via();
         warn!(
             transport, %remote, minutes = rest.as_secs() / 60,
-            "auto: connections over this way keep dropping, leaving it alone for a while"
+            "connections over this way keep dropping, leaving it alone for a while"
         );
     }
 
@@ -398,23 +646,23 @@ impl Ways {
     }
 
     /// Tries the better ways every now and then, for as long as the tunnel runs. `open`
-    /// starts a session over a link and puts it to work, like any other: users' new
-    /// connections go over it, which is the only test that shows whether they get through.
-    async fn come_back<F>(self: Arc<Self>, crypto: Crypto, open: F)
+    /// puts a session to work, like any other: users' new connections go over it, which is
+    /// the only test that shows whether they get through.
+    async fn come_back<F>(self: Arc<Self>, open: F)
     where
-        F: Fn(Link, Via) -> Arc<Session>,
+        F: Fn(Session) -> Arc<Session>,
     {
         loop {
             sleep(self.timing.retry / 20).await;
             for at in self.better() {
                 let way = &self.ways[at];
-                let connect = channel::connect(&way.dialer, &crypto, &[]);
-                let Ok(Ok(link)) = timeout(self.timing.attempt, connect).await else {
+                let connect = way.dialer.connect(&self.plan.crypto);
+                let Ok(Ok(opened)) = timeout(self.timing.attempt, connect).await else {
                     continue;
                 };
                 let Via { transport, remote } = way.via();
-                debug!(transport, %remote, "auto: trying a better way");
-                let session = open(link, way.via());
+                debug!(transport, %remote, "trying a better way");
+                let session = open(self.plan.session(opened, Some(way.via())));
                 if timeout(self.timing.hold, session.closed()).await.is_ok() {
                     self.leave(&mut self.lock(), at);
                     continue;
@@ -433,49 +681,71 @@ impl Ways {
 }
 
 /// The dialing side of a tunnel: one transport to one address, a named member (`mux.spread`
-/// or `multi`), or an `auto` tunnel's ways.
+/// or `multi`), or several ways (`auto` or `fallback_remotes`).
 pub enum Dial {
-    One(Dialer),
-    Fixed(TransportKind, Dialer),
-    Auto(Arc<Ways>),
+    One(Arc<Plan>, WayDialer),
+    Fixed(Arc<Plan>, TransportKind, WayDialer),
+    Many(Arc<Ways>),
 }
 
 impl Dial {
-    pub fn one(settings: &Settings, addr: &str, tuning: &Tuning) -> io::Result<Self> {
-        Ok(Self::One(Dialer::new(settings, addr, tuning)?))
-    }
-
-    /// One transport that reports its name from [`Self::connect`] (a `mux.spread` or
-    /// `multi` member), so the status shows which transports carry the sessions.
-    pub fn fixed(kind: TransportKind, dialer: Dialer) -> Self {
-        Self::Fixed(kind, dialer)
-    }
-
     /// `remotes`: the addresses of the other side, the one to prefer first.
-    pub fn auto(
-        base: &Settings,
-        token: &str,
-        remotes: &[&str],
-        tuning: &Tuning,
-    ) -> io::Result<Self> {
-        Self::auto_with(base, token, remotes, tuning, TIMING)
+    pub fn new(plan: Arc<Plan>, remotes: &[&str]) -> io::Result<Self> {
+        match (remotes, plan.settings.kind) {
+            (_, TransportKind::Auto) => Self::many(plan, remotes, TIMING),
+            ([addr], kind) => {
+                let dialer = plan.dialer(kind, addr)?;
+                Ok(Self::One(plan, dialer))
+            }
+            _ => Self::many(plan, remotes, TIMING),
+        }
     }
 
-    fn auto_with(
-        base: &Settings,
-        token: &str,
+    /// One transport that reports its name on each connected session (`mux.spread` or a
+    /// `multi` member), so `status` shows which transports carry the sessions.
+    pub fn fixed(plan: Arc<Plan>, kind: TransportKind, addr: &str) -> io::Result<Self> {
+        let dialer = plan.dialer(kind, addr)?;
+        Ok(Self::Fixed(plan, kind, dialer))
+    }
+
+    /// The dialers a tunnel keeps sessions with: one (`Dial::One` or `Dial::Many`), or with
+    /// `mux.spread` on `auto`, one `Dial::Fixed` per chosen auto transport.
+    pub fn dialers(
+        plan: Arc<Plan>,
         remotes: &[&str],
-        tuning: &Tuning,
-        timing: Timing,
-    ) -> io::Result<Self> {
+        spread: bool,
+        connections: usize,
+    ) -> io::Result<Vec<(Arc<Self>, usize)>> {
+        if plan.settings.kind == TransportKind::Auto && spread {
+            let first = remotes.first().copied().unwrap_or_default();
+            let each = spread_connections(connections, plan.kinds.len());
+            let mut dials = Vec::with_capacity(plan.kinds.len());
+            for &kind in &plan.kinds {
+                let at = addr_for(kind, first)?;
+                dials.push((Arc::new(Self::fixed(plan.clone(), kind, &at)?), each));
+            }
+            Ok(dials)
+        } else {
+            Ok(vec![(Arc::new(Self::new(plan, remotes)?), connections)])
+        }
+    }
+
+    fn many(plan: Arc<Plan>, remotes: &[&str], timing: Timing) -> io::Result<Self> {
+        let auto = plan.settings.kind == TransportKind::Auto;
+        let own = [plan.settings.kind];
+        let kinds = if auto { &plan.kinds[..] } else { &own };
         let mut ways = Vec::new();
         for remote in remotes {
-            for kind in KINDS {
-                let at = addr_for(kind, remote)?;
+            for &kind in kinds {
+                let at = if auto {
+                    addr_for(kind, remote)?
+                } else {
+                    (*remote).to_owned()
+                };
                 ways.push(Arc::new(Way {
                     kind,
                     remote: (*remote).into(),
-                    dialer: Dialer::new(&settings_for(base, kind, token), &at, tuning)?,
+                    dialer: plan.dialer(kind, &at)?,
                 }));
             }
         }
@@ -485,7 +755,8 @@ impl Dial {
             records: vec![Record::default(); ways.len()],
             live: Vec::new(),
         };
-        Ok(Self::Auto(Arc::new(Ways {
+        Ok(Self::Many(Arc::new(Ways {
+            plan,
             ways,
             state: Mutex::new(state),
             moves: watch::channel(0).0,
@@ -493,38 +764,16 @@ impl Dial {
         })))
     }
 
-    /// `mux.spread`: one dialer for each of [`KINDS`], each fixed to its transport, so
-    /// sessions are kept over all of them at the same time. Each one still reports its
-    /// transport from [`Self::connect`], so the status shows `kcp+tcpmux+ws`.
-    pub fn spread(
-        base: &Settings,
-        token: &str,
-        addr: &str,
-        tuning: &Tuning,
-    ) -> io::Result<Vec<Self>> {
-        let mut dials = Vec::with_capacity(KINDS.len());
-        for kind in KINDS {
-            let at = addr_for(kind, addr)?;
-            let dialer = Dialer::new(&settings_for(base, kind, token), &at, tuning)?;
-            dials.push(Self::fixed(kind, dialer));
-        }
-        Ok(dials)
-    }
-
-    /// Connects and authenticates, within `wait` (an `auto` tunnel takes longer when that is
-    /// not enough to try every way). For an `auto` or `multi` tunnel the way that got through
-    /// comes back too; the last error, if none did.
-    pub async fn connect(
-        &self,
-        crypto: &Crypto,
-        wait: Duration,
-    ) -> io::Result<(Link, Option<Via>)> {
+    /// Connects, authenticates and starts a session, within `wait` (several ways take longer
+    /// when that is not enough to try each). Of several, the session names the way that got
+    /// through; the last error, if none did.
+    pub async fn connect(&self, wait: Duration) -> io::Result<Session> {
         match self {
-            Self::One(dialer) => timeout(wait, channel::connect(dialer, crypto, &[]))
+            Self::One(plan, dialer) => timeout(wait, dialer.connect(&plan.crypto))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handshake timed out"))?
-                .map(|link| (link, None)),
-            Self::Fixed(kind, dialer) => timeout(wait, channel::connect(dialer, crypto, &[]))
+                .map(|opened| plan.session(opened, None)),
+            Self::Fixed(plan, kind, dialer) => timeout(wait, dialer.connect(&plan.crypto))
                 .await
                 .map_err(|_| {
                     io::Error::new(
@@ -532,17 +781,14 @@ impl Dial {
                         format!("{} handshake timed out", kind.name()),
                     )
                 })?
-                .map(|link| (link, Some(Via::accepted(kind.name())))),
-            Self::Auto(ways) => {
-                let (link, via) = ways.connect(crypto, wait).await?;
-                Ok((link, Some(via)))
-            }
+                .map(|opened| plan.session(opened, Some(Via::accepted(kind.name())))),
+            Self::Many(ways) => ways.connect(wait).await,
         }
     }
 
     /// To be told of every session that comes up over a link of [`Dial::connect`].
     pub fn watch(&self, session: &Arc<Session>) {
-        if let Self::Auto(ways) = self {
+        if let Self::Many(ways) = self {
             ways.watch(session);
         }
     }
@@ -551,20 +797,20 @@ impl Dial {
     /// [`crate::session::maintain`]).
     pub fn moves(&self) -> Option<watch::Receiver<u64>> {
         match self {
-            Self::One(_) | Self::Fixed(_, _) => None,
-            Self::Auto(ways) => Some(ways.moves.subscribe()),
+            Self::One(..) | Self::Fixed(..) => None,
+            Self::Many(ways) => Some(ways.moves.subscribe()),
         }
     }
 
-    /// The task that takes an `auto` tunnel back to a better way; `None` when there is
-    /// nothing to go back to.
-    pub fn come_back<F>(&self, crypto: Crypto, open: F) -> Option<impl Future<Output = ()> + Send>
+    /// The task that takes the tunnel back to a better way; `None` when there is nothing to
+    /// go back to.
+    pub fn come_back<F>(&self, open: F) -> Option<impl Future<Output = ()> + Send>
     where
-        F: Fn(Link, Via) -> Arc<Session> + Send + Sync + 'static,
+        F: Fn(Session) -> Arc<Session> + Send + Sync + 'static,
     {
         match self {
-            Self::One(_) | Self::Fixed(_, _) => None,
-            Self::Auto(ways) => Some(ways.clone().come_back(crypto, open)),
+            Self::One(..) | Self::Fixed(..) => None,
+            Self::Many(ways) => Some(ways.clone().come_back(open)),
         }
     }
 }
@@ -573,10 +819,16 @@ impl Dial {
 mod tests {
     use super::*;
     use crate::config::{Encryption, Profile};
+    #[cfg(feature = "quic")]
+    use crate::config::{MuxSettings, QuicConfig};
     use crate::crypto::ReplayFilter;
-    use crate::mux::{tests::config, MuxSession, Side};
+    use crate::mux::tests::config;
     use crate::session::maintain;
-    use tokio::net::TcpListener;
+    use std::collections::{hash_map::Entry, HashMap};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
     use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
     use tokio::task::JoinHandle;
 
@@ -587,6 +839,7 @@ mod tests {
     const QUICK: Timing = Timing {
         attempt: Duration::from_secs(4),
         stagger: Duration::from_millis(700),
+        patience: Duration::from_millis(1400),
         short: Duration::from_secs(5),
         rest: Duration::from_secs(60),
         rest_max: Duration::from_secs(600),
@@ -594,14 +847,15 @@ mod tests {
         hold: Duration::from_millis(700),
     };
 
-    /// A port that is free for TCP and UDP, with the next one free for TCP.
+    /// A port that is free for TCP and UDP, with the next two free for TCP.
     async fn ports() -> (TcpListener, u16) {
         loop {
             let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = tcp.local_addr().unwrap().port();
-            if port < u16::MAX
+            if port < u16::MAX - 1
                 && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
                 && std::net::TcpListener::bind(("127.0.0.1", port + 1)).is_ok()
+                && std::net::TcpListener::bind(("127.0.0.1", port + 2)).is_ok()
             {
                 return (tcp, port);
             }
@@ -612,63 +866,128 @@ mod tests {
         Crypto::new(TOKEN, Encryption::Auto).with_mux(true)
     }
 
-    /// The accepting side of one transport of the tunnel on `addr`; it drops each session
-    /// after `lives`.
-    async fn serve(kind: TransportKind, addr: &str, lives: Duration) -> JoinHandle<()> {
+    /// What each side of a test tunnel over `kind` connects or listens with, QUIC included.
+    fn plan(kind: TransportKind, side: Side) -> Arc<Plan> {
+        plan_of(base(kind), side)
+    }
+
+    fn plan_of(settings: Settings, side: Side) -> Arc<Plan> {
+        plan_with(settings, side, KINDS.to_vec())
+    }
+
+    fn plan_with(settings: Settings, side: Side, kinds: Vec<TransportKind>) -> Arc<Plan> {
         let tuning = Tuning::for_profile(Profile::Balanced);
+        #[cfg(feature = "quic")]
+        let quic = {
+            let own = with_transport_quic();
+            let quic = QuicConfig {
+                obfs: true,
+                ..QuicConfig::default()
+            };
+            Some(QuicPlan {
+                settings: QuicSettings::new(crypto().psk(), &quic, &own, &tuning).unwrap(),
+                sni: None,
+            })
+        };
+        Arc::new(Plan {
+            settings,
+            kinds,
+            token: TOKEN.into(),
+            #[cfg(feature = "quic")]
+            quic,
+            tuning,
+            crypto: crypto(),
+            side,
+            // Pinging as fast as a tunnel with several ways does.
+            sessions: SessionConfig {
+                keepalive: Duration::from_secs(PING_SECS),
+                ..config()
+            },
+        })
+    }
+
+    /// The mux settings of an `auto` tunnel (for QUIC's timeouts).
+    #[cfg(feature = "quic")]
+    fn with_transport_quic() -> MuxSettings {
+        Config::parse(&format!(
+            "role = \"exit\"\nmode = \"reverse\"\n[tunnel]\ntransport = \"auto\"\n\
+             remote = \"127.0.0.1:1000\"\ntoken = \"{TOKEN}\"\n"
+        ))
+        .unwrap()
+        .mux()
+    }
+
+    /// The accepting side of one transport of an `auto` tunnel on `addr`; it drops each
+    /// session after `lives`.
+    async fn serve(kind: TransportKind, addr: &str, lives: Duration) -> JoinHandle<()> {
+        let plan = plan(TransportKind::Auto, Side::Server);
         let at = addr_for(kind, addr).unwrap();
-        let settings = settings_for(&Settings::default(), kind, TOKEN);
         // Another test's connection may hold the port for a moment.
         let mut tries = 0;
-        let listener = loop {
-            match Listener::bind(&settings, &at, &tuning).await {
-                Ok(listener) => break listener,
+        let door = loop {
+            match plan.bind(kind, &at).await {
+                Ok(door) => break door,
                 Err(e) if tries == 50 => panic!("{at}: {e}"),
                 Err(_) => tries += 1,
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
+        let hold = move |session: Session| {
+            tokio::spawn(async move {
+                let _ = timeout(lives, session.closed()).await;
+            });
+        };
         tokio::spawn(async move {
+            #[cfg_attr(not(feature = "quic"), allow(clippy::infallible_destructuring_match))]
+            let listener = match door {
+                Door::Stream(listener) => listener,
+                #[cfg(feature = "quic")]
+                Door::Quic(door) => {
+                    let link = Default::default();
+                    return plan
+                        .accept_quic(door, "quic", link, move |s, _| hold(s))
+                        .await;
+                }
+            };
             let replay = Arc::new(ReplayFilter::default());
             while let Ok((incoming, _)) = listener.accept().await {
-                let (replay, wait) = (replay.clone(), tuning.handshake_timeout);
+                let (replay, plan) = (replay.clone(), plan.clone());
                 tokio::spawn(async move {
                     // A try that another way overtook ends here.
-                    let Ok(link) = channel::accept(incoming, &crypto(), &replay, wait).await else {
-                        return;
-                    };
-                    let session = MuxSession::over(link, Side::Server, config());
-                    let _ = timeout(lives, session.closed()).await;
+                    let wait = plan.tuning.handshake_timeout;
+                    if let Ok(link) = channel::accept(incoming, &crypto(), &replay, wait).await {
+                        hold(plan.accepted(link, "test"));
+                    }
                 });
             }
         })
     }
 
     fn dial(remotes: &[&str], timing: Timing) -> Dial {
-        let tuning = Tuning::for_profile(Profile::Balanced);
-        Dial::auto_with(&Settings::default(), TOKEN, remotes, &tuning, timing).unwrap()
+        dial_over(TransportKind::Auto, remotes, timing)
+    }
+
+    fn dial_over(kind: TransportKind, remotes: &[&str], timing: Timing) -> Dial {
+        Dial::many(plan(kind, Side::Client), remotes, timing).unwrap()
+    }
+
+    /// The settings of a tunnel whose transport is `kind`.
+    fn base(kind: TransportKind) -> Settings {
+        Settings {
+            kind,
+            ..Settings::default()
+        }
     }
 
     /// Keeps one session up the way a tunnel does, and tells of each that comes up.
     fn keep(dial: Dial) -> UnboundedReceiver<Arc<Session>> {
         let dial = Arc::new(dial);
         let (tx, up) = unbounded_channel();
-        let over = |link, via| {
-            let session = MuxSession::over(link, Side::Client, config());
-            session.set_via(via);
-            session
-        };
-        let come_back = dial.come_back(crypto(), move |link, via| {
-            Arc::new(Session::Kmux(over(link, via)))
-        });
-        tokio::spawn(come_back.unwrap());
+        tokio::spawn(dial.come_back(Arc::new).unwrap());
         let d = dial.clone();
         let connect = move || {
             let d = d.clone();
-            async move {
-                let (link, via) = d.connect(&crypto(), Duration::from_secs(20)).await?;
-                Ok(Session::Kmux(over(link, via.unwrap())))
-            }
+            async move { d.connect(Duration::from_secs(20)).await }
         };
         let moves = dial.moves();
         tokio::spawn(maintain(
@@ -693,26 +1012,33 @@ mod tests {
     }
 
     #[test]
-    fn ws_is_on_the_next_port_with_a_path_from_the_token() {
+    fn each_transport_has_its_own_address_and_settings() {
         assert_eq!(
-            addr_for(TransportKind::Tcpmux, "0.0.0.0:4000").unwrap(),
-            "0.0.0.0:4000"
+            addr_for(TransportKind::Tcpmux, "1.2.3.4:3080").unwrap(),
+            "1.2.3.4:3080"
         );
         assert_eq!(
-            addr_for(TransportKind::Kcp, "[::]:4000").unwrap(),
-            "[::]:4000"
+            addr_for(TransportKind::Kcp, "1.2.3.4:3080").unwrap(),
+            "1.2.3.4:3080"
         );
         assert_eq!(
-            addr_for(TransportKind::Ws, "[2001:db8::1]:4000").unwrap(),
-            "[2001:db8::1]:4001"
+            addr_for(TransportKind::Ws, "[::1]:3080").unwrap(),
+            "[::1]:3081"
         );
-        assert!(addr_for(TransportKind::Ws, "0.0.0.0:65535").is_err());
-
+        assert_eq!(
+            addr_for(TransportKind::Quic, "[::1]:3080").unwrap(),
+            "[::1]:3081"
+        );
+        assert_eq!(
+            addr_for(TransportKind::Wss, "[::1]:3080").unwrap(),
+            "[::1]:3082"
+        );
+        assert!(addr_for(TransportKind::Ws, "no-port").is_err());
         let base = Settings::default();
-        let ws = settings_for(&base, TransportKind::Ws, TOKEN).ws.unwrap();
-        assert_eq!(ws.path.len(), 17);
-        assert!(ws.path.starts_with('/'));
-        assert_ne!(ws.path, ws_path("another-token"));
+        let ws = settings_for(&base, TransportKind::Ws, TOKEN);
+        assert_eq!(ws.kind, TransportKind::Ws);
+        assert!(ws.ws.is_some_and(|w| w.path.len() == 17));
+        assert_ne!(ws_path(TOKEN), ws_path("another-token"));
         assert!(settings_for(&base, TransportKind::Kcp, TOKEN).ws.is_none());
     }
 
@@ -731,13 +1057,84 @@ mod tests {
         serve(TransportKind::Kcp, &addr, FOREVER).await;
         let dial = dial(&[&addr], QUICK);
         let started = Instant::now();
-        let (_, via) = dial.connect(&crypto(), FOREVER).await.unwrap();
-        assert_eq!(via.unwrap().transport, "kcp");
+        let session = dial.connect(FOREVER).await.unwrap();
+        assert_eq!(session.via().unwrap().transport, "kcp");
         assert!(started.elapsed() >= QUICK.stagger, "TCP was tried first");
         // The next connect starts with it: no wait for the stalled TCP.
         let started = Instant::now();
-        assert!(dial.connect(&crypto(), FOREVER).await.is_ok());
+        assert!(dial.connect(FOREVER).await.is_ok());
         assert!(started.elapsed() < QUICK.stagger);
+    }
+
+    /// TCP and KCP get nowhere (nothing of them is there): QUIC, on the next UDP port, does.
+    #[cfg(feature = "quic")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quic_is_one_of_the_ways() {
+        let (tcp, port) = ports().await;
+        drop(tcp);
+        let addr = format!("127.0.0.1:{port}");
+        serve(TransportKind::Quic, &addr, FOREVER).await;
+        let plan = plan_with(base(TransportKind::Auto), Side::Client, CHOICES.to_vec());
+        let mut up = keep(Dial::many(plan, &[&addr], QUICK).unwrap());
+        let over_quic = next(&mut up).await;
+        assert_eq!(over_quic.via().unwrap().transport, "quic");
+        // And it is left for a better one when that works.
+        serve(TransportKind::Tcpmux, &addr, FOREVER).await;
+        assert_eq!(next(&mut up).await.via().unwrap().transport, "tcpmux");
+        timeout(Duration::from_secs(5), over_quic.closed())
+            .await
+            .unwrap();
+        assert!(over_quic.closed_locally(), "retired, not lost");
+    }
+
+    /// An address where everything is swallowed without a word: all of its ports are held.
+    async fn silent() -> (String, impl Sized) {
+        let (tcp, port) = ports().await;
+        let held = (
+            std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap(),
+            std::net::UdpSocket::bind(("127.0.0.1", port + 1)).unwrap(),
+            std::net::TcpListener::bind(("127.0.0.1", port + 1)).unwrap(),
+            std::net::TcpListener::bind(("127.0.0.1", port + 2)).unwrap(),
+        );
+        (format!("127.0.0.1:{port}"), (tcp, held))
+    }
+
+    /// With every transport chosen and the first address silent for all of them, the next one
+    /// is not kept waiting for each in turn.
+    #[cfg(feature = "quic")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_transports_do_not_slow_the_move_to_the_next_address() {
+        let (first, _held) = silent().await;
+        let (tcp, port) = ports().await;
+        drop(tcp);
+        let second = format!("127.0.0.1:{port}");
+        serve(TransportKind::Tcpmux, &second, FOREVER).await;
+        let plan = plan_with(base(TransportKind::Auto), Side::Client, CHOICES.to_vec());
+        let dial = Dial::many(plan, &[&first, &second], TIMING).unwrap();
+        let started = Instant::now();
+        let session = dial.connect(FOREVER).await.unwrap();
+        assert_eq!(&*session.via().unwrap().remote, second);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    /// The second address gets through sooner, but the first one still can over a transport
+    /// that is further down the list: the first address is what the user wants.
+    #[cfg(feature = "quic")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_better_way_wins_over_one_that_was_sooner() {
+        let (tcp, first) = ports().await;
+        let (tcp2, second) = ports().await;
+        drop(tcp2);
+        let (first, second) = (format!("127.0.0.1:{first}"), format!("127.0.0.1:{second}"));
+        serve(TransportKind::Tcpmux, &second, FOREVER).await;
+        serve(TransportKind::Wss, &first, FOREVER).await;
+        let plan = plan_with(base(TransportKind::Auto), Side::Client, CHOICES.to_vec());
+        let dial = Dial::many(plan, &[&first, &second], QUICK).unwrap();
+        let session = dial.connect(FOREVER).await.unwrap();
+        let via = session.via().unwrap();
+        assert_eq!((via.transport, &*via.remote), ("wss", first.as_str()));
+        drop(tcp);
     }
 
     /// The first address is dead: the next in the user's order is used, and named.
@@ -750,13 +1147,12 @@ mod tests {
         let (dead, live) = (format!("127.0.0.1:{dead}"), format!("127.0.0.1:{port}"));
         serve(TransportKind::Tcpmux, &live, FOREVER).await;
         let dial = dial(&[&dead, &live], QUICK);
-        let (_, via) = dial.connect(&crypto(), FOREVER).await.unwrap();
-        let via = via.unwrap();
+        let session = dial.connect(FOREVER).await.unwrap();
+        let via = session.via().unwrap();
         assert_eq!((via.transport, &*via.remote), ("tcpmux", live.as_str()));
         // With every way dead the error comes back, without waiting for the deadline.
         let none = self::dial(&[&dead], QUICK);
-        let crypto = crypto();
-        let failed = timeout(Duration::from_secs(10), none.connect(&crypto, FOREVER)).await;
+        let failed = timeout(Duration::from_secs(10), none.connect(FOREVER)).await;
         assert!(failed.unwrap().is_err());
     }
 
@@ -779,11 +1175,8 @@ mod tests {
         serve(TransportKind::Tcpmux, &remotes[2], FOREVER).await;
         let remotes: Vec<&str> = remotes.iter().map(String::as_str).collect();
         let dial = dial(&remotes, QUICK);
-        let (_, via) = dial
-            .connect(&crypto(), Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert_eq!(&*via.unwrap().remote, remotes[2]);
+        let session = dial.connect(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(&*session.via().unwrap().remote, remotes[2]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -826,9 +1219,158 @@ mod tests {
         assert!(!home.is_closed());
     }
 
+    /// A tunnel over one transport of its own moves between its addresses the same way, and
+    /// never to another transport or port.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_transport_moves_between_its_addresses_and_back() {
+        let (tcp, first) = ports().await;
+        drop(tcp);
+        let (tcp, second) = ports().await;
+        drop(tcp);
+        let (first, second) = (format!("127.0.0.1:{first}"), format!("127.0.0.1:{second}"));
+        // TCP answers on the first address, which is nothing to a KCP tunnel.
+        serve(TransportKind::Tcpmux, &first, FOREVER).await;
+        serve(TransportKind::Kcp, &second, FOREVER).await;
+        let mut up = keep(dial_over(TransportKind::Kcp, &[&first, &second], QUICK));
+        let backup = next(&mut up).await;
+        let via = backup.via().unwrap();
+        assert_eq!((via.transport, &*via.remote), ("kcp", second.as_str()));
+        serve(TransportKind::Kcp, &first, FOREVER).await;
+        let home = next(&mut up).await;
+        let via = home.via().unwrap();
+        assert_eq!((via.transport, &*via.remote), ("kcp", first.as_str()));
+    }
+
+    /// A path to `to` that passes everything until it is cut; from then on it swallows all of
+    /// it without a word, as a filtered network does (nothing is closed or refused).
+    async fn path(kind: TransportKind, to: &str) -> (String, Arc<AtomicBool>) {
+        let (tcp, port) = ports().await;
+        let (cut, to) = (Arc::new(AtomicBool::new(false)), to.to_owned());
+        let is_cut = cut.clone();
+        if matches!(kind, TransportKind::Kcp | TransportKind::Quic) {
+            drop(tcp);
+            let front = Arc::new(UdpSocket::bind(("127.0.0.1", port)).await.unwrap());
+            tokio::spawn(async move {
+                let mut backs: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
+                let mut buf = vec![0; 65_536];
+                loop {
+                    let Ok((n, from)) = front.recv_from(&mut buf).await else {
+                        continue;
+                    };
+                    if is_cut.load(Relaxed) {
+                        continue;
+                    }
+                    if let Entry::Vacant(slot) = backs.entry(from) {
+                        let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                        back.connect(&to).await.unwrap();
+                        slot.insert(back.clone());
+                        let (front, is_cut) = (front.clone(), is_cut.clone());
+                        tokio::spawn(async move {
+                            let mut buf = vec![0; 65_536];
+                            while let Ok(n) = back.recv(&mut buf).await {
+                                if !is_cut.load(Relaxed) {
+                                    let _ = front.send_to(&buf[..n], from).await;
+                                }
+                            }
+                        });
+                    }
+                    let _ = backs[&from].send(&buf[..n]).await;
+                }
+            });
+        } else {
+            tokio::spawn(async move {
+                while let Ok((user, _)) = tcp.accept().await {
+                    let (to, is_cut) = (to.clone(), is_cut.clone());
+                    tokio::spawn(async move {
+                        let (ur, uw) = user.into_split();
+                        let (sr, sw) = TcpStream::connect(&to).await.unwrap().into_split();
+                        let pass = |mut from: OwnedReadHalf, mut to: OwnedWriteHalf| {
+                            let is_cut = is_cut.clone();
+                            async move {
+                                let mut buf = vec![0; 16_384];
+                                loop {
+                                    let n = from.read(&mut buf).await.unwrap_or(0);
+                                    if is_cut.load(Relaxed) {
+                                        // Held open, and silent.
+                                        std::future::pending::<()>().await;
+                                    }
+                                    if n == 0 || to.write_all(&buf[..n]).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        tokio::join!(pass(ur, sw), pass(sr, uw));
+                    });
+                }
+            });
+        }
+        (format!("127.0.0.1:{port}"), cut)
+    }
+
+    /// The first address works, and is then cut without a word while the tunnel uses it: with
+    /// the timing of a real tunnel the next address has taken over some seconds later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_address_that_is_cut_in_use_is_left_for_the_next() {
+        for kind in [
+            TransportKind::Tcpmux,
+            TransportKind::Ws,
+            TransportKind::Kcp,
+            #[cfg(feature = "quic")]
+            TransportKind::Quic,
+        ] {
+            let mut servers = Vec::new();
+            for _ in 0..2 {
+                let (tcp, port) = ports().await;
+                drop(tcp);
+                let addr = format!("127.0.0.1:{port}");
+                serve(kind, &addr, FOREVER).await;
+                servers.push(addr_for(kind, &addr).unwrap());
+            }
+            let (first, cut) = path(kind, &servers[0]).await;
+            let settings = settings_for(&Settings::default(), kind, TOKEN);
+            let remotes = [first.as_str(), servers[1].as_str()];
+            let mut up = keep(Dial::new(plan_of(settings, Side::Client), &remotes).unwrap());
+            let on_first = next(&mut up).await;
+            assert_eq!(&*on_first.via().unwrap().remote, first, "{kind:?}");
+            sleep(Duration::from_secs(1)).await;
+            cut.store(true, Relaxed);
+            let since = Instant::now();
+            let on_second = next(&mut up).await;
+            let took = since.elapsed();
+            assert_eq!(&*on_second.via().unwrap().remote, servers[1], "{kind:?}");
+            assert!(took < Duration::from_secs(12), "{kind:?}: {took:?}");
+        }
+    }
+
+    #[test]
+    fn a_tunnel_has_a_way_for_each_transport_on_each_address() {
+        let ways = |kind, remotes: &[&str]| match Dial::new(plan(kind, Side::Client), remotes) {
+            Ok(Dial::One(..)) => 1,
+            Ok(Dial::Fixed(..)) => 1,
+            Ok(Dial::Many(ways)) => ways.ways.len(),
+            Err(e) => panic!("{e}"),
+        };
+        let two = ["127.0.0.1:1000", "[::1]:1000"];
+        assert_eq!(ways(TransportKind::Auto, &two[..1]), 3);
+        assert_eq!(ways(TransportKind::Auto, &two), 6);
+        for kind in [
+            TransportKind::Tcpmux,
+            TransportKind::Ws,
+            TransportKind::Wss,
+            TransportKind::Kcp,
+            #[cfg(feature = "quic")]
+            TransportKind::Quic,
+        ] {
+            let one = Dial::new(plan(kind, Side::Client), &two[..1]).unwrap();
+            assert!(matches!(one, Dial::One(..)), "{kind:?}");
+            assert_eq!(ways(kind, &two), 2, "{kind:?}");
+        }
+    }
+
     #[test]
     fn a_way_is_left_alone_longer_each_time_and_trusted_again_when_it_holds() {
-        let Dial::Auto(ways) = dial(&["127.0.0.1:1000"], TIMING) else {
+        let Dial::Many(ways) = dial(&["127.0.0.1:1000"], TIMING) else {
             unreachable!()
         };
         let resting = |ways: &Ways| ways.lock().records[0].resting.map(|t| t - Instant::now());
@@ -851,36 +1393,5 @@ mod tests {
         ways.ended(0, TIMING.rest);
         ways.leave(&mut ways.lock(), 0);
         assert!((minutes(&ways) - 10.0).abs() < 0.1);
-    }
-
-    /// `mux.spread` keeps simultaneous sessions across all 3 transports and reports their
-    /// names.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn spread_keeps_each_transport_fixed() {
-        let (tcp, port) = ports().await;
-        drop(tcp);
-        let addr = format!("127.0.0.1:{port}");
-        let tuning = Tuning::for_profile(Profile::Balanced);
-        let base = Settings::default();
-        let listeners = bind_all(&base, TOKEN, &addr, &tuning).await.unwrap();
-        assert_eq!(listeners.len(), 3);
-        let crypto = crypto();
-        for (_, listener) in listeners {
-            let c = crypto.clone();
-            tokio::spawn(async move {
-                let replay = Arc::new(ReplayFilter::default());
-                while let Ok((inc, _)) = listener.accept().await {
-                    let _ = channel::accept(inc, &c, &replay, Duration::from_secs(5)).await;
-                }
-            });
-        }
-        let dials = Dial::spread(&base, TOKEN, &addr, &tuning).unwrap();
-        assert_eq!(dials.len(), 3);
-        let mut names = Vec::new();
-        for d in dials {
-            let (_, via) = d.connect(&crypto, Duration::from_secs(5)).await.unwrap();
-            names.push(via.unwrap().transport);
-        }
-        assert_eq!(names, ["tcpmux", "kcp", "ws"]);
     }
 }

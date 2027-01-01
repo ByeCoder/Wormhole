@@ -8,14 +8,89 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
+use serde::Deserialize;
+
 /// IPv4 header without options.
 pub const IPV4_HEADER: usize = 20;
 /// TCP header without options.
 pub const TCP_HEADER: usize = 20;
+/// UDP header.
+pub const UDP_HEADER: usize = 8;
+/// ICMP / ICMPv6 echo header.
+pub const ICMP_HEADER: usize = 8;
+/// Maximum single IPv4 packet size sent before IP-level fragmentation on `spoof`
+/// (`DF = 0` + 8-byte-aligned fragments above this, since ICMP `Frag Needed` goes to the
+/// forged `spoof_ip` rather than back to the sender).
+pub const SPOOF_FRAG_MTU: usize = 1480;
 /// The most a TCP segment can carry.
 pub const MAX_PAYLOAD: usize = (u16::MAX as usize) - TCP_HEADER;
 
-const IPPROTO_TCP: u8 = 6;
+pub const IPPROTO_ICMP_V4: u8 = 1;
+pub const IPPROTO_TCP_V4: u8 = 6;
+pub const IPPROTO_UDP_V4: u8 = 17;
+pub const IPPROTO_ICMP_V6: u8 = 58;
+
+const IPPROTO_TCP: u8 = IPPROTO_TCP_V4;
+const ICMP_ECHO_REQUEST: u8 = 8;
+const ICMPV6_ECHO_REQUEST: u8 = 128;
+
+/// Carrier protocol used for forged IPv4 packets in `transport = "spoof"`, following
+/// `ParsaKSH/spoof-tunnel` (supports asymmetric send/receive protocols too).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpoofProto {
+    /// Synthetic IPv4 + TCP `SYN` (`0x02`) with payload: passes stateful firewalls that
+    /// drop unestablished `ACK|PSH` on unidirectional forged 4-tuples.
+    #[default]
+    #[serde(alias = "tcp-syn", alias = "syn")]
+    Tcp,
+    /// Legacy synthetic IPv4 + TCP `ACK|PSH` (`0x18`).
+    #[serde(alias = "psh-ack", alias = "ack")]
+    TcpAck,
+    /// Forged IPv4 + UDP datagram; received on an ordinary bound UDP socket.
+    Udp,
+    /// Forged IPv4 + ICMP Echo Request (protocol 1, type 8).
+    Icmp,
+    /// Forged IPv4 carrying ICMPv6 Echo Request (protocol 58, type 128) — passes IPv4
+    /// firewalls that forget to filter IP protocol 58.
+    Icmpv6,
+}
+
+impl SpoofProto {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::TcpAck => "tcp-ack",
+            Self::Udp => "udp",
+            Self::Icmp => "icmp",
+            Self::Icmpv6 => "icmpv6",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "tcp" | "tcp-syn" | "syn" => Some(Self::Tcp),
+            "tcp-ack" | "psh-ack" | "ack" => Some(Self::TcpAck),
+            "udp" => Some(Self::Udp),
+            "icmp" => Some(Self::Icmp),
+            "icmpv6" => Some(Self::Icmpv6),
+            _ => None,
+        }
+    }
+
+    pub fn ip_proto(self) -> u8 {
+        match self {
+            Self::Tcp | Self::TcpAck => IPPROTO_TCP_V4,
+            Self::Udp => IPPROTO_UDP_V4,
+            Self::Icmp => IPPROTO_ICMP_V4,
+            Self::Icmpv6 => IPPROTO_ICMP_V6,
+        }
+    }
+
+    pub fn is_tcp(self) -> bool {
+        matches!(self, Self::Tcp | Self::TcpAck)
+    }
+}
 const FLAG_FIN: u8 = 0x01;
 const FLAG_SYN: u8 = 0x02;
 const FLAG_RST: u8 = 0x04;
@@ -133,6 +208,327 @@ pub fn build_spoofed_ipv4_tcp(
     Ok(())
 }
 
+/// Builds one or more IPv4 datagrams (fragmenting at `mtu` on 8-byte boundaries when
+/// needed, with `DF = 0`) carrying `payload` encapsulated in `proto` (`tcp` SYN,
+/// `tcp-ack`, `udp`, `icmp`, or `icmpv6`-over-IPv4).
+#[allow(clippy::too_many_arguments)]
+pub fn build_spoofed_frames(
+    proto: SpoofProto,
+    source_ip: Ipv4Addr,
+    source_port: u16,
+    dest_ip: Ipv4Addr,
+    dest_port: u16,
+    ip_id: u16,
+    sequence: u32,
+    acknowledgment: u32,
+    mtu: usize,
+    payload: &[u8],
+    l4_scratch: &mut Vec<u8>,
+    frames_out: &mut Vec<Vec<u8>>,
+) -> io::Result<()> {
+    build_spoof_l4(
+        proto,
+        source_ip,
+        source_port,
+        dest_ip,
+        dest_port,
+        sequence,
+        acknowledgment,
+        payload,
+        l4_scratch,
+    )?;
+    frames_out.clear();
+    let mtu = mtu.clamp(576, u16::MAX as usize);
+    let ip_proto = proto.ip_proto();
+    if IPV4_HEADER + l4_scratch.len() <= mtu {
+        let mut pkt = Vec::with_capacity(IPV4_HEADER + l4_scratch.len());
+        write_ipv4_header(
+            &mut pkt,
+            source_ip,
+            dest_ip,
+            ip_id,
+            0,
+            false,
+            ip_proto,
+            l4_scratch.len(),
+        );
+        pkt.extend_from_slice(l4_scratch);
+        frames_out.push(pkt);
+        return Ok(());
+    }
+    let max_chunk = ((mtu - IPV4_HEADER) / 8) * 8;
+    let mut offset = 0usize;
+    while offset < l4_scratch.len() {
+        let end = (offset + max_chunk).min(l4_scratch.len());
+        let more = end < l4_scratch.len();
+        let chunk = &l4_scratch[offset..end];
+        let mut pkt = Vec::with_capacity(IPV4_HEADER + chunk.len());
+        write_ipv4_header(
+            &mut pkt,
+            source_ip,
+            dest_ip,
+            ip_id,
+            offset as u16,
+            more,
+            ip_proto,
+            chunk.len(),
+        );
+        pkt.extend_from_slice(chunk);
+        frames_out.push(pkt);
+        offset = end;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_spoof_l4(
+    proto: SpoofProto,
+    source_ip: Ipv4Addr,
+    source_port: u16,
+    dest_ip: Ipv4Addr,
+    dest_port: u16,
+    sequence: u32,
+    acknowledgment: u32,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    out.clear();
+    match proto {
+        SpoofProto::Tcp | SpoofProto::TcpAck => {
+            let len = TCP_HEADER + payload.len();
+            if IPV4_HEADER + len > u16::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "spoof TCP payload does not fit in an IPv4 datagram",
+                ));
+            }
+            out.reserve(len);
+            out.extend_from_slice(&source_port.to_be_bytes());
+            out.extend_from_slice(&dest_port.to_be_bytes());
+            out.extend_from_slice(&sequence.to_be_bytes());
+            let (ack, flags) = if proto == SpoofProto::Tcp {
+                (0u32, FLAG_SYN)
+            } else {
+                (acknowledgment, FLAG_ACK | FLAG_PSH)
+            };
+            out.extend_from_slice(&ack.to_be_bytes());
+            out.push(5 << 4);
+            out.push(flags);
+            out.extend_from_slice(&WINDOW.to_be_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(payload);
+            let csum = tcp_checksum(source_ip, dest_ip, out);
+            out[16..18].copy_from_slice(&csum.to_be_bytes());
+        }
+        SpoofProto::Udp => {
+            let len = UDP_HEADER + payload.len();
+            if IPV4_HEADER + len > u16::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "spoof UDP payload does not fit in an IPv4 datagram",
+                ));
+            }
+            out.reserve(len);
+            out.extend_from_slice(&source_port.to_be_bytes());
+            out.extend_from_slice(&dest_port.to_be_bytes());
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(payload);
+            let mut csum = !checksum16(pseudo_sum_proto(source_ip, dest_ip, IPPROTO_UDP_V4, out));
+            if csum == 0 {
+                csum = u16::MAX;
+            }
+            out[6..8].copy_from_slice(&csum.to_be_bytes());
+        }
+        SpoofProto::Icmp | SpoofProto::Icmpv6 => {
+            let len = ICMP_HEADER + payload.len();
+            if IPV4_HEADER + len > u16::MAX as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "spoof ICMP payload does not fit in an IPv4 datagram",
+                ));
+            }
+            out.reserve(len);
+            let echo_type = if proto == SpoofProto::Icmp {
+                ICMP_ECHO_REQUEST
+            } else {
+                ICMPV6_ECHO_REQUEST
+            };
+            out.push(echo_type);
+            out.push(0);
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&dest_port.to_be_bytes());
+            out.extend_from_slice(&(sequence as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            let csum = !checksum16(sum_bytes(out));
+            out[2..4].copy_from_slice(&csum.to_be_bytes());
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_ipv4_header(
+    out: &mut Vec<u8>,
+    source_ip: Ipv4Addr,
+    dest_ip: Ipv4Addr,
+    ip_id: u16,
+    frag_offset_bytes: u16,
+    more_fragments: bool,
+    protocol: u8,
+    body_len: usize,
+) {
+    let total = (IPV4_HEADER + body_len) as u16;
+    let mut flags_offset = frag_offset_bytes / 8;
+    if more_fragments {
+        flags_offset |= 0x2000;
+    }
+    out.push(0x45);
+    out.push(0);
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(&ip_id.to_be_bytes());
+    out.extend_from_slice(&flags_offset.to_be_bytes());
+    out.push(64);
+    out.push(protocol);
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&source_ip.octets());
+    out.extend_from_slice(&dest_ip.octets());
+    let ip_csum = !checksum16(sum_bytes(&out[..IPV4_HEADER]));
+    out[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+}
+
+/// Parses an incoming raw IPv4 packet for `transport = "spoof"`:
+/// - `Tcp` / `TcpAck`: accepts BOTH `SYN` and `ACK` data segments (rejecting `RST`/`FIN`),
+/// - `Icmp`: accepts IPv4 protocol 1 Echo Request (type 8) whose echo identifier is
+///   `local_port` (or any identifier when `local_port == 0`),
+/// - `Icmpv6`: accepts IPv4 protocol 58 Echo Request (type 128) whose echo identifier is
+///   `local_port` (or any identifier when `local_port == 0`).
+pub fn parse_spoofed_raw<'a>(
+    proto: SpoofProto,
+    packet: &'a [u8],
+    local_ip: Ipv4Addr,
+    local_port: u16,
+    allow_empty: bool,
+) -> Option<Incoming<'a>> {
+    if packet.len() < IPV4_HEADER + 8 || packet[0] >> 4 != 4 {
+        return None;
+    }
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    if header_len < IPV4_HEADER || packet.len() < header_len + 8 {
+        return None;
+    }
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if total_len < header_len + 8 || total_len > packet.len() {
+        return None;
+    }
+    let fragment = u16::from_be_bytes([packet[6], packet[7]]);
+    if fragment & 0x3fff != 0 {
+        return None;
+    }
+    if packet[9] != proto.ip_proto() {
+        return None;
+    }
+    let source_ip = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let destination_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    let to_us = if local_ip.is_unspecified() {
+        !(destination_ip.is_unspecified()
+            || destination_ip.is_multicast()
+            || destination_ip.is_broadcast())
+    } else {
+        destination_ip == local_ip
+    };
+    if !to_us || source_ip.is_unspecified() || source_ip.is_multicast() || source_ip.is_broadcast()
+    {
+        return None;
+    }
+    let body = &packet[header_len..total_len];
+    match proto {
+        SpoofProto::Tcp | SpoofProto::TcpAck => {
+            if body.len() < TCP_HEADER {
+                return None;
+            }
+            let source_port = u16::from_be_bytes([body[0], body[1]]);
+            let destination_port = u16::from_be_bytes([body[2], body[3]]);
+            if source_port == 0 || (local_port != 0 && destination_port != local_port) {
+                return None;
+            }
+            let data_offset = usize::from(body[12] >> 4) * 4;
+            if data_offset < TCP_HEADER || data_offset > body.len() {
+                return None;
+            }
+            let flags = body[13];
+            if flags & (FLAG_RST | FLAG_FIN) != 0 || flags & (FLAG_SYN | FLAG_ACK) == 0 {
+                return None;
+            }
+            if !tcp_checksum_valid(source_ip, destination_ip, body) {
+                return None;
+            }
+            let payload = &body[data_offset..];
+            if !allow_empty && payload.is_empty() {
+                return None;
+            }
+            Some(Incoming {
+                payload,
+                peer: SocketAddrV4::new(source_ip, source_port),
+                sequence: u32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+                local: destination_ip,
+            })
+        }
+        SpoofProto::Icmp | SpoofProto::Icmpv6 => {
+            if body.len() < ICMP_HEADER {
+                return None;
+            }
+            let want_type = if proto == SpoofProto::Icmp {
+                ICMP_ECHO_REQUEST
+            } else {
+                ICMPV6_ECHO_REQUEST
+            };
+            if body[0] != want_type || body[1] != 0 {
+                return None;
+            }
+            let id = u16::from_be_bytes([body[4], body[5]]);
+            if local_port != 0 && id != local_port {
+                return None;
+            }
+            if checksum16(sum_bytes(body)) != u16::MAX {
+                return None;
+            }
+            let seq = u16::from_be_bytes([body[6], body[7]]);
+            let payload = &body[ICMP_HEADER..];
+            if !allow_empty && payload.is_empty() {
+                return None;
+            }
+            Some(Incoming {
+                payload,
+                peer: SocketAddrV4::new(source_ip, id),
+                sequence: u32::from(seq),
+                local: destination_ip,
+            })
+        }
+        SpoofProto::Udp => {
+            if body.len() < UDP_HEADER {
+                return None;
+            }
+            let source_port = u16::from_be_bytes([body[0], body[1]]);
+            let destination_port = u16::from_be_bytes([body[2], body[3]]);
+            if source_port == 0 || (local_port != 0 && destination_port != local_port) {
+                return None;
+            }
+            let payload = &body[UDP_HEADER..];
+            if !allow_empty && payload.is_empty() {
+                return None;
+            }
+            Some(Incoming {
+                payload,
+                peer: SocketAddrV4::new(source_ip, source_port),
+                sequence: 0,
+                local: destination_ip,
+            })
+        }
+    }
+}
+
 /// One's-complement 16-bit sum of `bytes` (for the IPv4 header checksum).
 fn sum_bytes(bytes: &[u8]) -> u32 {
     let mut sum = 0u32;
@@ -222,12 +618,16 @@ fn tcp_checksum_valid(source: Ipv4Addr, destination: Ipv4Addr, tcp: &[u8]) -> bo
 
 /// The one's-complement sum of the TCP pseudo-header and `tcp`.
 fn pseudo_sum(source: Ipv4Addr, destination: Ipv4Addr, tcp: &[u8]) -> u32 {
+    pseudo_sum_proto(source, destination, IPPROTO_TCP, tcp)
+}
+
+fn pseudo_sum_proto(source: Ipv4Addr, destination: Ipv4Addr, proto: u8, l4: &[u8]) -> u32 {
     let mut sum = 0u32;
     add_words(&mut sum, &source.octets());
     add_words(&mut sum, &destination.octets());
-    sum += u32::from(IPPROTO_TCP);
-    sum += tcp.len() as u32;
-    add_words(&mut sum, tcp);
+    sum += u32::from(proto);
+    sum += l4.len() as u32;
+    add_words(&mut sum, l4);
     sum
 }
 
@@ -500,5 +900,86 @@ mod tests {
         let payload = vec![0u8; MAX_PAYLOAD];
         let mut out = Vec::new();
         assert!(build_spoofed_ipv4_tcp(ip, 1, ip, 2, 0, 0, 0, &payload, &mut out).is_err());
+    }
+
+    #[test]
+    fn spoofed_frames_round_trip_across_all_protocols_and_fragmentation() {
+        let spoof = Ipv4Addr::new(5, 6, 7, 8);
+        let real = Ipv4Addr::new(198, 51, 100, 20);
+        let mut l4 = Vec::new();
+        let mut frames = Vec::new();
+        for proto in [
+            SpoofProto::Tcp,
+            SpoofProto::TcpAck,
+            SpoofProto::Udp,
+            SpoofProto::Icmp,
+            SpoofProto::Icmpv6,
+        ] {
+            build_spoofed_frames(
+                proto,
+                spoof,
+                443,
+                real,
+                8090,
+                0x1234,
+                99,
+                77,
+                SPOOF_FRAG_MTU,
+                b"spoof-v3-payload",
+                &mut l4,
+                &mut frames,
+            )
+            .unwrap();
+            assert_eq!(frames.len(), 1);
+            let pkt = &frames[0];
+            assert!(ipv4_checksum_ok(&pkt[..IPV4_HEADER]));
+            // DF bit must NOT be set on spoofed frames.
+            assert_eq!(u16::from_be_bytes([pkt[6], pkt[7]]) & 0x4000, 0);
+            let parsed = parse_spoofed_raw(proto, pkt, real, 8090, false).unwrap();
+            assert_eq!(parsed.payload, b"spoof-v3-payload");
+            assert_eq!(*parsed.peer.ip(), spoof);
+        }
+
+        // Large payload fragments cleanly on 8-byte boundaries with MF set on early pieces.
+        let big = vec![0xab; 2600];
+        build_spoofed_frames(
+            SpoofProto::Tcp,
+            spoof,
+            443,
+            real,
+            8090,
+            0x7788,
+            1,
+            0,
+            1000,
+            &big,
+            &mut l4,
+            &mut frames,
+        )
+        .unwrap();
+        assert!(frames.len() >= 3);
+        let mut reassembled = Vec::new();
+        for (i, frag) in frames.iter().enumerate() {
+            assert!(ipv4_checksum_ok(&frag[..IPV4_HEADER]));
+            let fo = u16::from_be_bytes([frag[6], frag[7]]);
+            let mf = (fo & 0x2000) != 0;
+            assert_eq!(mf, i + 1 < frames.len());
+            assert_eq!((fo & 0x1fff) as usize * 8, reassembled.len());
+            reassembled.extend_from_slice(&frag[IPV4_HEADER..]);
+        }
+        let mut whole = Vec::with_capacity(IPV4_HEADER + reassembled.len());
+        write_ipv4_header(
+            &mut whole,
+            spoof,
+            real,
+            0x7788,
+            0,
+            false,
+            IPPROTO_TCP_V4,
+            reassembled.len(),
+        );
+        whole.extend_from_slice(&reassembled);
+        let parsed = parse_spoofed_raw(SpoofProto::Tcp, &whole, real, 8090, false).unwrap();
+        assert_eq!(parsed.payload, &big[..]);
     }
 }

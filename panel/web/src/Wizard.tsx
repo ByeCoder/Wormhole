@@ -11,28 +11,31 @@ import { MuxFields, MuxToggle, SpreadToggle, emptyMux, muxSpecOf, muxToSpec } fr
 import { TlsChoice, emptyTls, tlsReady } from "./TlsChoice";
 import { EncryptionChoice, cipherOf, cipherReady } from "./EncryptionChoice";
 import { QuicObfs, obfsOf } from "./QuicObfs";
+import { SMART_NEW, SmartChoice, smartOf, tooOldForChoice } from "./SmartChoice";
 import { DnsResolvers, NO_DNS_PATH, dnsFields, dnsProblem } from "./DnsResolvers";
 import type { DnsPath } from "./DnsResolvers";
 import { DEFAULT_MEMBERS, MultiPicker, membersReady } from "./MultiPicker";
 import { KcpFields, emptyKcp, kcpSpecOf, kcpToSpec } from "./PaqetFields";
 import { SpoofFields, emptySpoof, spoofToPair } from "./SpoofFields";
 import { PerIpLimit, perIpOf } from "./PerIpLimit";
+import { SockoptFields, emptySockopt, hasSockopt, sockoptBad, sockoptOf } from "./SockoptFields";
 import { UdpFlows, udpFlowsOf } from "./UdpFlows";
 import { ProxyProtocol, proxyOf } from "./ProxyProtocol";
 import type { ProxyChoice } from "./ProxyProtocol";
 import { Choice, More, noteOf, pairOf } from "./Choice";
 import { BenchPanel, benchLabel, isV6 } from "./Benchmark";
 import type { BenchChoice } from "./Benchmark";
-import { DEFAULT_HANDSHAKE, DEFAULT_SNI, MUX_OPTIONAL, TRANSPORTS, hostPort, joinTransport, multiPorts, runsTransport, transportLabel, transportName } from "./transport";
+import { DEFAULT_HANDSHAKE, DEFAULT_SNI, MUX_OPTIONAL, SMART_CORE, TRANSPORTS, hostPort, joinTransport, multiPorts, runsTransport, smartPorts, transportLabel, transportName } from "./transport";
 import { PortPresets } from "./PortPresets";
-import { Paths, pathsOf } from "./Paths";
+import { BackupPorts, BackupReady, backupName, backupServers, backupSpot, canHaveBackup } from "./Backup";
+import { AddPath, Paths, onePathWhy, paqetPaths, pathsOf } from "./Paths";
 import { WsModeChoice, wsModeField } from "./WsMode";
 import type { WsMode } from "./WsMode";
 import { FIRST_TUNNEL_PORT, firstTunnelPort, freeTunnelPort, hostOf, portOf, portsInUse } from "./ports";
 import { DirectDownloadToggle, SeparateDownloadFields, emptySeparate, separateFields, separateProblem } from "./SeparateDownload";
 
 export const PROFILES = ["balanced", "ultraspeed", "gaming"] as const;
-const NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 /** A tunnel name made from the names of its two servers ("tehran-1" and "fra" give "tehran-1-fra"), or "" when nothing usable is left. */
 export function suggestName(entry: string, exit: string): string {
@@ -99,7 +102,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   // The name follows the two servers picked (tehran-frankfurt) until one is typed.
   const [nameTouched, setNameTouched] = useState(false);
   // Which field the error of the first step is about, to show it there.
-  const [errAt, setErrAt] = useState<"name" | "servers" | null>(null);
+  const [errAt, setErrAt] = useState<"name" | "servers" | "backup" | null>(null);
   const [entry, setEntry] = useState(() => (online.length === 2 ? likelyEntry(online) : ""));
   const [exit, setExit] = useState(() => (online.length === 2 ? (online.find((s) => s.id !== likelyEntry(online))?.id ?? "") : ""));
   const [mode, setMode] = useState("reverse");
@@ -134,9 +137,11 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   // address, never over a private network.
   const paqet = transport === "paqet" || transport === "spoof" || transport === "icmp";
   const spoofOn = transport === "spoof";
-  // A smart tunnel can have more addresses to dial: the ones after `dialHost`, in order.
-  const [others, setOthers] = useState<string[]>([]);
   const { networks, links } = useNetworks();
+  // A tunnel can have more addresses to dial: the ones after `dialHost`, in order. `listing`: they are asked
+  // for, so the one address is shown as a list too.
+  const [others, setOthers] = useState<string[]>([]);
+  const [listing, setListing] = useState(false);
   const [wsPath, setWsPath] = useState("/");
   const [wsMode, setWsMode] = useState<WsMode>("websocket");
   const [wsHost, setWsHost] = useState("");
@@ -144,8 +149,16 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   const [sni, setSni] = useState(DEFAULT_SNI);
   const [stHandshake, setStHandshake] = useState(DEFAULT_HANDSHAKE);
   const [mux, setMux] = useState(emptyMux());
-  const smart = transport === "auto" && !netId && !mux.spread;
-  const paths = smart ? pathsOf(dialHost, others) : [dialHost];
+  const [separate, setSeparate] = useState(emptySeparate());
+  const [directDl, setDirectDl] = useState(false);
+  const onePath = onePathWhy(transport, muxOn, {
+    spread: !!mux.spread,
+    separate: !netId && separate.on && !["quic", "auto", "multi"].includes(transport),
+    dnsResolvers: has("dns") && dnsPath.on,
+  });
+  const more = paqet ? paqetPaths(others, links) : others;
+  const listed = !onePath && !netId && (listing || more.length > 0);
+  const paths = listed ? pathsOf(dialHost, more) : [dialHost];
   const listenHost = !paqet && paths.some(isV6) ? "[::]" : "0.0.0.0";
   const [kcp, setKcp] = useState(emptyKcp());
   const [tls, setTls] = useState(emptyTls());
@@ -153,6 +166,8 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   const [encAck, setEncAck] = useState(false);
   // Sealed QUIC (obfs) is on unless it is turned off: it is what makes QUIC work where it is filtered.
   const [obfs, setObfs] = useState(true);
+  // The transports of a smart tunnel, in order: the core's own while one of its servers is too old for a choice.
+  const [kinds, setKinds] = useState(SMART_NEW);
   // Once the address to dial is typed (or loaded from the tunnel), it is not guessed again.
   const [dialTouched, setDialTouched] = useState(false);
   const [ports, setPorts] = useState("");
@@ -160,15 +175,25 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   const [target, setTarget] = useState("127.0.0.1");
   const [perIp, setPerIp] = useState("");
   const [udpFlows, setUdpFlows] = useState("");
+  const [sockopt, setSockopt] = useState(emptySockopt());
   const [proxy, setProxy] = useState<ProxyChoice>("off");
-  const [separate, setSeparate] = useState(emptySeparate());
-  const [directDl, setDirectDl] = useState(false);
   const [pool, setPool] = useState<number | undefined>();
   const [check, setCheck] = useState<{ entry: CheckReply; exit: CheckReply } | null>(null);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState("");
   const [opId, setOpId] = useState<string | null>(null);
   const op = useOp(opId);
+  // A backup server: a second entry to the same exit, made right after the tunnel itself.
+  const [adding, setAdding] = useState(false);
+  const [backup, setBackup] = useState("");
+  const backupAllowed = canHaveBackup(transport, !netId && separate.on && !["quic", "auto", "multi"].includes(transport));
+  const activeBackup = backupAllowed ? backup : "";
+  // (A backup server uses the same transports.)
+  const oldForChoice = tooOldForChoice(servers, [entry, exit, activeBackup]);
+  const smartKinds = oldForChoice.length ? SMART_CORE : kinds;
+  const [spareId, setSpareId] = useState<string | null>(null);
+  const [spareError, setSpareError] = useState("");
+  const spareOp = useOp(spareId);
 
   useEffect(() => {
     const id = requestAnimationFrame(() => setOn(true));
@@ -197,6 +222,11 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
       setError("");
     }
   }, [entry, exit]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A server that became the entry or the exit is not a backup for it any more.
+  useEffect(() => {
+    if (backup && (backup === entry || backup === exit)) setBackup("");
+  }, [backup, entry, exit]);
+  const spareChoices = entry && exit ? backupServers(servers, entry, exit) : [];
 
   // A benchmark result chosen: its direction, transport (with mux, as the benchmark measured it), the private
   // network of a GRE path, and the IPv6 address of an IPv6 path (or back to the IPv4 one from an IPv6 address).
@@ -218,12 +248,25 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   const greLink = netId ? linkBetween(links, netId, entry, exit) : undefined;
   // The tunnel listens on the private address of the server that accepts it, in either mode.
   const greAddr = greLink ? (greLink.a === acceptor ? greLink.addr_a : greLink.addr_b) : "";
+  // One address becomes a list of them; the private network the tunnel runs over is its first.
+  const addPath = () => {
+    if (greAddr) {
+      setDialTouched(true);
+      setDialHost(greAddr);
+      setNetId("");
+    }
+    setListing(true);
+  };
   const udp = !multi && (transport === "quic" || transport === "kcp" || transport === "dns");
   const isWs = has("ws") || has("wss");
 
   // The accepting server's address, as the other one reaches it. A new tunnel starts from
   // the best guess (the address set for it, else the one the panel sees) until one is typed.
   const acceptorServer = servers.find((s) => s.id === acceptor);
+  const entryServer = servers.find((s) => s.id === entry);
+  const exitServer = servers.find((s) => s.id === exit);
+  const entryChoices = entryServer ? addressesOf(entryServer) : [];
+  const exitChoices = exitServer ? addressesOf(exitServer) : [];
   const addrChoices = acceptorServer ? addressesOf(acceptorServer) : [];
   useEffect(() => {
     if (dialTouched || !acceptorServer) return;
@@ -242,14 +285,14 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   useEffect(() => {
     if (!paqet) return;
     if (netId) setNetId("");
-    if (isV6(dialHost) && ipv4Choices[0]) setDialHost(ipv4Choices[0]);
+    if (dialHost && paqetPaths([dialHost], links).length === 0 && ipv4Choices[0]) setDialHost(ipv4Choices[0]);
   }, [paqet, acceptor]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // The port a new tunnel listens on starts at 3080 and moves up past the ports the accepting
   // server's other tunnels hold: 3080, then 3081, then 3082. It follows the choice of server
-  // and transport (auto needs one more port), and stops once a port is typed.
+  // and transport (auto and multi need extra ports), and stops once a port is typed.
   const takenPorts = useMemo(() => portsInUse(acceptorServer), [acceptorServer]);
-  const suggestedPort = String(freeTunnelPort(takenPorts, transport, members.length));
+  const suggestedPort = String(freeTunnelPort(takenPorts, transport, smartKinds, members.length));
   useEffect(() => {
     if (!portTouched) setListenPort(suggestedPort);
   }, [portTouched, suggestedPort]);
@@ -275,11 +318,14 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
     shadowtls_handshake: has("shadowtls") && stHandshake.trim() ? stHandshake.trim() : undefined,
     mux: muxSpecOf(mux, transport, muxOn),
     kcp: kcpSpecOf(kcp, transport, profile),
-    spoof: spoofOn ? spoofToPair(spoof).spoof : undefined,
+    spoof: spoofOn ? spoofToPair(spoof, mode).spoof : undefined,
     encryption: cipherOf(enc, transport),
     quic_obfs: obfsOf(obfs, has("quic") ? "quic" : transport),
+    auto_transports: smartOf(smartKinds, transport),
     max_conns_per_ip: perIpOf(perIp).value,
     udp_max_flows: protocol.includes("udp") ? udpFlowsOf(udpFlows).value : undefined,
+    entry_sockopt: sockoptOf(sockopt, "entry", transport),
+    exit_sockopt: sockoptOf(sockopt, "exit", transport),
     proxy_protocol: proxyOf(proxy, protocol),
     tls_cert: has("wss") && tls.mode !== "self" && tls.cert ? tls.cert : undefined,
     tls_key: has("wss") && tls.mode !== "self" && tls.key ? tls.key : undefined,
@@ -287,7 +333,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
     forwards: parsed.forwards,
     multi: multi ? members : undefined,
     ...(has("dns") ? dnsFields(dnsPath) : {}),
-    ...separateFields(separate, transport, listenHost, listenPort),
+    ...(!netId ? separateFields(separate, transport, listenHost, listenPort) : {}),
     direct_download: protocol !== "udp" && directDl ? true : undefined,
   });
 
@@ -298,6 +344,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
       if (!name) return t("wz.nameEmpty");
       if (!NAME.test(name)) return t("wz.nameBad");
       if (takenNames.has(name)) return t("wz.nameTaken");
+      if (adding && !backup) return t("bs.needPick");
     }
     if (s === 2) {
       if (!/^\d{1,5}$/.test(listenPort) || +listenPort < 1 || +listenPort > 65535) return t("wz.port", { server: serverName(acceptor) });
@@ -316,7 +363,8 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
       const bad = kcpToSpec(kcp, profile).bad;
       if (bad) return t(`kcp.bad.${bad}`);
     }
-    if (s === 1 && spoofOn && spoofToPair(spoof).bad) return t("spoof.bad");
+    if (s === 1 && spoofOn && spoofToPair(spoof, mode).bad) return t("spoof.bad");
+    if (s === 1 && hasSockopt(transport) && sockoptBad(sockopt)) return t(`sockopt.bad.${sockoptBad(sockopt)}`);
     if (s === 3 && parsed.bad !== undefined) return parsed.bad ? t("wz.badPorts", { bit: parsed.bad }) : t("wz.ports");
     if (s === 3 && perIpOf(perIp).bad) return t("perip.bad");
     if (s === 3 && protocol.includes("udp") && udpFlowsOf(udpFlows).bad) return t("udpflows.bad");
@@ -330,7 +378,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
       const p = problem(step);
       if (p) {
         if (step === 0) {
-          const at = !entry || !exit || entry === exit ? "servers" : "name";
+          const at = !entry || !exit || entry === exit ? "servers" : p === t("bs.needPick") ? "backup" : "name";
           setErrAt(at);
           if (at === "name") document.getElementById("wz-name")?.focus();
         }
@@ -369,13 +417,27 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
     }
   };
 
-  const running = !!opId && (!op || op.state === "running");
+  // The tunnel is up: its backup is next. Whatever comes of it, the tunnel stays.
+  const spare = activeBackup ? backupSpot(request(), activeBackup, servers) : null;
+  const mainUp = op?.state === "done";
+  useEffect(() => {
+    if (!mainUp || !spare || spareId || spareError) return;
+    api
+      .addBackup({ main: name, name: backupName(serverName(activeBackup), serverName(exit), new Set([...takenNames, name])), entry: activeBackup, dial: spare.host, port: +spare.port })
+      .then((r) => setSpareId(r.op))
+      .catch((e) => setSpareError(e instanceof ApiError ? opError(t, e.code, new Map(servers.map((x) => [x.id, x.name]))) : String(e)));
+  }, [mainUp]); // eslint-disable-line react-hooks/exhaustive-deps
+  const spareRuns = mainUp && !!activeBackup && !spareError && (!spareOp || spareOp.state === "running");
+  const spareWhy = spareError || (spareOp?.state === "failed" ? opError(t, spareOp.error, new Map(servers.map((x) => [x.id, x.name]))) : "");
+
+  const running = !!opId && (!op || op.state === "running" || spareRuns);
+  const done = mainUp && !spareRuns;
   const labels = [t("wz.s1"), t("wz.s2"), t("wz.s3"), t("wz.s4"), t("wz.s5")];
   const dir = lang === "fa" ? -1 : 1;
 
   const leave = () => {
     if (running) return;
-    if (opId || (step === 0 && !ports && !nameTouched)) return onClose();
+    if (opId || (step === 0 && !ports && !nameTouched && !adding)) return onClose();
     setLeaving(true);
   };
   const leaveNow = useRef(leave);
@@ -394,6 +456,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   const muxSpec = muxToSpec(mux);
   const kcpSpec = kcpToSpec(kcp, profile);
   const kcpNote = transport === "paqet" && kcpSpec.spec ? t("kcp.custom") : t("kcp.fromProfile");
+  const sockoptSet = !!(sockoptOf(sockopt, "entry", transport) || sockoptOf(sockopt, "exit", transport));
   const selfSigned = has("wss") && tls.mode === "self";
   const plainTcp = transport === "tcp" && !muxOn;
   const udpPorts = protocol.includes("udp");
@@ -402,6 +465,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
       transport !== "quic" && pairOf(t("enc.title"), t(`enc.${enc}`)),
       has("quic") && obfs && "obfs",
       pairOf("mux", t(muxShown ? "mux.on" : "mux.off")),
+      sockoptSet && t("sockopt.title"),
     ],
     [],
   );
@@ -439,7 +503,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
         </div>
         <ol>
           {labels.map((label, i) => (
-            <li key={label} className={op?.state === "done" || i < step ? "done" : i === step ? "now" : ""} aria-current={i === step ? "step" : undefined} onClick={() => i < step && !running && !opId && void go(i)}>
+            <li key={label} className={done || i < step ? "done" : i === step ? "now" : ""} aria-current={i === step ? "step" : undefined} onClick={() => i < step && !running && !opId && void go(i)}>
               <span className="mound" />
               <span className="lbl">{label}</span>
             </li>
@@ -450,7 +514,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
       <div className="wz-body">
         <div className="wz-inner">
           <div className={`wz-step ${back ? "back" : ""}`} key={step} style={{ ["--dir" as string]: dir }}>
-            
+
             {step === 0 && (
               <>
                 <h3 className="wz-q">{t("wz.q1")}</h3>
@@ -496,6 +560,52 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     </span>
                   )}
                 </div>
+                {spareChoices.length > 0 &&
+                  (adding ? (
+                    <div className="wz-backup">
+                      <Picker
+                        label={t("bs.pick")}
+                        note={t("bs.what", { exit: serverName(exit) })}
+                        servers={spareChoices}
+                        value={backup}
+                        onPick={(id) => {
+                          setBackup(id);
+                          if (errAt === "backup") {
+                            setErrAt(null);
+                            setError("");
+                          }
+                        }}
+                      />
+                      {errAt === "backup" && (
+                        <p className="err small" role="alert">
+                          {error}
+                        </p>
+                      )}
+                      <button
+                        className="btn btn-quiet btn-sm"
+                        type="button"
+                        onClick={() => {
+                          setAdding(false);
+                          setBackup("");
+                          if (errAt === "backup") {
+                            setErrAt(null);
+                            setError("");
+                          }
+                        }}
+                      >
+                        <Icon name="x" size={16} />
+                        {t("bs.none")}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="wz-backup">
+                      <button className="btn btn-ghost btn-sm" type="button" onClick={() => setAdding(true)}>
+                        <Icon name="plus" size={18} />
+                        {t("bs.add")}
+                      </button>
+                      <span className="help">{t("bs.sub")}</span>
+                    </div>
+                  ))}
               </>
             )}
 
@@ -528,12 +638,25 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                   <Choice label={t("wz.transport")} mono value={transport} options={TRANSPORTS.map((x) => [x, transportName(x)])} onChange={setTransport} hint={t(`wz.tr.${transport}`)} />
                   {multi && <MultiPicker value={members} onChange={setMembers} />}
                   {has("dns") && <DnsResolvers value={dnsPath} onChange={setDnsPath} listener={serverName(acceptor)} dialer={serverName(dialer)} />}
+                  {spoofOn && (
+                    <SpoofFields
+                      value={spoof}
+                      onChange={setSpoof}
+                      entryName={serverName(entry)}
+                      exitName={serverName(exit)}
+                      mode={mode}
+                      listenPort={listenPort}
+                      entryChoices={entryChoices}
+                      exitChoices={exitChoices}
+                    />
+                  )}
                   <WsModeChoice transport={transport} value={wsMode} onChange={setWsMode} />
                   <Choice label={t("wz.profile")} value={profile} options={PROFILES.map((p) => [p, t(`wz.pf.${p}`)])} onChange={setProfile} hint={t(`wz.pf.${profile}.d`)} />
                 </div>
                 <More title={t("more.title")} note={kindNote} show={step === 1 && !!error}>
                   <EncryptionChoice value={enc} onChange={setEnc} transport={transport} ack={encAck} onAck={setEncAck} />
                   {has("quic") && <QuicObfs value={obfs} onChange={setObfs} />}
+                  {transport === "auto" && <SmartChoice value={smartKinds} onChange={setKinds} old={oldForChoice} port={listenPort} />}
                   <MuxToggle transport={transport} value={muxOn} onChange={setMuxOn} />
                   <SpreadToggle transport={transport} value={mux} onChange={setMux} />
                   {(muxOn || !MUX_OPTIONAL.includes(transport)) && (
@@ -541,14 +664,14 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                       <MuxFields value={mux} onChange={setMux} profile={profile} transport={transport} />
                     </More>
                   )}
+                  {hasSockopt(transport) && (
+                    <More title={t("sockopt.title")} note={t(sockoptSet ? "sockopt.set" : "sockopt.unset")} show={step === 1 && !!error && !!sockoptBad(sockopt)}>
+                      <SockoptFields value={sockopt} onChange={setSockopt} transport={transport} entryName={serverName(entry)} exitName={serverName(exit)} />
+                    </More>
+                  )}
                   {transport === "paqet" && (
                     <More title={t("kcp.title")} note={kcpNote} show={step === 1 && !!error && !!kcpSpec.bad}>
                       <KcpFields value={kcp} onChange={setKcp} profile={profile} />
-                    </More>
-                  )}
-                  {spoofOn && (
-                    <More title={t("spoof.title")} note={t("spoof.note")} show={step === 1 && !!error && !!spoofToPair(spoof).bad}>
-                      <SpoofFields value={spoof} onChange={setSpoof} entryName={serverName(entry)} exitName={serverName(exit)} />
                     </More>
                   )}
                 </More>
@@ -559,7 +682,24 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
               <>
                 <h3 className="wz-q">{t("wz.q3")}</h3>
                 <p className="wz-lead">{t("wz.lead3", { acceptor: serverName(acceptor), dialer: serverName(dialer) })}</p>
-                <GreChoice value={netId} onChange={setNetId} networks={networks} links={links} entry={entry} exit={exit} acceptor={acceptor} port={listenPort} serverName={serverName} blocked={paqet ? (transport === "icmp" ? t("icmp.noNetwork") : t("paqet.noNetwork")) : undefined} />
+                {/* In a list of addresses a private network is one of them. */}
+                {paths.length < 2 && (
+                  <GreChoice
+                    value={netId}
+                    onChange={(id) => {
+                      setNetId(id);
+                      setListing(false);
+                    }}
+                    networks={networks}
+                    links={links}
+                    entry={entry}
+                    exit={exit}
+                    acceptor={acceptor}
+                    port={listenPort}
+                    serverName={serverName}
+                    blocked={paqet ? (transport === "icmp" ? t("icmp.noNetwork") : transport === "spoof" ? t("spoof.noNetwork") : t("paqet.noNetwork")) : undefined}
+                  />
+                )}
                 <div className="grid-2 wz-grid">
                   <div className="field">
                     <label htmlFor="wz-port">{t("wz.port", { server: serverName(acceptor) })}</label>
@@ -577,7 +717,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     {!portTouched && suggestedPort !== String(firstTunnelPort(transport)) && (
                       <span className="help">{t("wz.portMoved", { first: String(firstTunnelPort(transport)), server: serverName(acceptor), port: suggestedPort })}</span>
                     )}
-                    {transport === "auto" && <span className="help">{t("wz.autoPorts", { server: serverName(acceptor), tcp: listenPort, udp: listenPort, ws: String(+listenPort + 1) })}</span>}
+                    {transport === "auto" && <span className="help">{t("wz.autoPorts", { server: serverName(acceptor), ports: smartPorts(smartKinds, listenPort, lang) })}</span>}
                     {multi && (
                       <span className="help" dir="auto">
                         {t("wz.multiPorts", { server: serverName(acceptor), ports: multiPorts(+listenPort, members).map((m) => `${m.transport} ${m.proto} ${m.port}`).join(" · ") })}
@@ -585,7 +725,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     )}
                     {udp && <span className="help">{t("wz.portUdp")}</span>}
                   </div>
-                  {!smart && (
+                  {!listed && (
                     <div className="field" hidden={!!netId}>
                       <label htmlFor="wz-dial">{t("wz.dial", { server: serverName(acceptor), other: serverName(dialer) })}</label>
                       <input
@@ -600,7 +740,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                         }}
                       />
                       <span className="help">{t("wz.dialHelp")}</span>
-                      {paqet && <span className="help">{transport === "icmp" ? t("icmp.ipv4Only") : t("paqet.ipv4Only")}</span>}
+                      {paqet && <span className="help">{transport === "icmp" ? t("icmp.ipv4Only") : transport === "spoof" ? t("spoof.ipv4Only") : t("paqet.ipv4Only")}</span>}
                       {(paqet ? ipv4Choices : addrChoices).length > 0 && (
                         <span className="addr-chips" aria-label={t("wz.dialSeen", { server: serverName(acceptor) })}>
                           {(paqet ? ipv4Choices : addrChoices).map((a) => (
@@ -623,9 +763,10 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     </div>
                   )}
                 </div>
-                {smart && (
+                {listed ? (
                   <Paths
                     id="wz-path"
+                    transport={transport}
                     value={paths}
                     onChange={(list) => {
                       setDialTouched(true);
@@ -640,9 +781,9 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     acceptor={acceptor}
                     serverName={serverName}
                   />
+                ) : (
+                  <AddPath why={onePath ? t(onePath) : netId && !greAddr ? t("paths.needLink") : undefined} onAdd={addPath} />
                 )}
-                {transport === "auto" && !!netId && <p className="help">{t("paths.only")}</p>}
-                {transport === "auto" && !netId && !!mux.spread && <p className="help">{t("paths.spread")}</p>}
                 {!netId && (
                   <SeparateDownloadFields
                     id="wz-sep"
@@ -662,8 +803,10 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     server={acceptor}
                     serverName={serverName(acceptor)}
                     onHost={(h) => {
-                      setDialTouched(true);
-                      setDialHost(h);
+                      if (!listed) {
+                        setDialTouched(true);
+                        setDialHost(h);
+                      }
                     }}
                   />
                 )}
@@ -816,6 +959,21 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                                     <dd className="mono">{proxy}</dd>
                                   </>
                                 )}
+                                {spare && (
+                                  <>
+                                    <dt>{t("bs.title")}</dt>
+                                    <dd>
+                                      {serverName(activeBackup)}
+                                      <BackupPorts main={request()} acceptor={spare.acceptor?.name ?? ""} port={spare.port} entry={serverName(activeBackup)} />
+                                    </dd>
+                                  </>
+                                )}
+                                {backup && !backupAllowed && (
+                                  <>
+                                    <dt>{t("bs.title")}</dt>
+                                    <dd className="muted small">{t("bs.unsupported")}</dd>
+                                  </>
+                                )}
                               </>
                             )}
                           </dl>
@@ -830,8 +988,20 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     {c}
                   </p>
                 ))}
-                <Checklist op={op} />
-                {op?.state === "done" && <p className="ok small">{t("tun.done")}</p>}
+                {!(mainUp && !!activeBackup) && <Checklist op={op} />}
+                {mainUp && !!activeBackup && (
+                  <>
+                    <h4 className="wz-part">{t("bs.making", { server: serverName(activeBackup) })}</h4>
+                    <Checklist op={spareOp} />
+                    {spareWhy && (
+                      <p className="err small" role="alert">
+                        {t("bs.failed", { why: spareWhy })}
+                      </p>
+                    )}
+                    {spareOp?.state === "done" && <BackupReady server={servers.find((s) => s.id === activeBackup)!} />}
+                  </>
+                )}
+                {done && !spareWhy && <p className="ok small">{t("tun.done")}</p>}
                 {op?.state === "failed" && (
                   <>
                     <p className="err small">{t("tun.failed", { why: opError(t, op.error, new Map(servers.map((x) => [x.id, x.name]))) })}</p>
@@ -852,7 +1022,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
           </button>
         )}
         <span className="grow" />
-        {op?.state === "done" && (
+        {done && (
           <button className="btn btn-primary" type="button" onClick={onClose}>
             {t("wz.close")}
           </button>
@@ -904,11 +1074,28 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   );
 }
 
-function Picker({ label, servers, value, other, locked, onPick }: { label: string; servers: ServerInfo[]; value: string; other: string; locked: boolean; onPick: (id: string) => void }) {
+export function Picker({
+  label,
+  note,
+  servers,
+  value,
+  other,
+  locked = false,
+  onPick,
+}: {
+  label: string;
+  note?: string;
+  servers: ServerInfo[];
+  value: string;
+  other?: string;
+  locked?: boolean;
+  onPick: (id: string) => void;
+}) {
   const { t } = useApp();
   return (
     <div className="field">
       <span className="label">{label}</span>
+      {note && <span className="help">{note}</span>}
       <div className="pick-list" role="radiogroup" aria-label={label}>
         {servers.map((s) => {
           const disabled = locked || !s.online || s.id === other;

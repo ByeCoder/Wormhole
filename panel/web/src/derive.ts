@@ -4,10 +4,10 @@ import type { ProbeStatus, ServerInfo, TunnelInfo, TunnelMeta, TunnelStatus } fr
 
 export type TunnelState = "up" | "down" | "off";
 
-/** The servers with each tunnel's label and place from the panel put on it. */
-export function withMeta(servers: ServerInfo[], meta: Record<string, TunnelMeta> | undefined): ServerInfo[] {
-  if (!meta) return servers;
-  return servers.map((s) => ({ ...s, tunnels: s.tunnels.map((t) => (meta[t.name] ? { ...t, meta: meta[t.name] } : t)) }));
+/** The servers with each tunnel's label and place from the panel put on it, and whose backup it is. */
+export function withMeta(servers: ServerInfo[], meta: Record<string, TunnelMeta> = {}, backups: Record<string, string> = {}): ServerInfo[] {
+  const of = (t: TunnelInfo) => (meta[t.name] || backups[t.name] ? { ...t, meta: { ...meta[t.name], backup_of: backups[t.name] } } : t);
+  return servers.map((s) => ({ ...s, tunnels: s.tunnels.map(of) }));
 }
 
 export interface Side {
@@ -23,6 +23,9 @@ export interface Tunnel {
   title: string;
   /** Its place as the admin arranged the tunnels; null: after those, as the servers list them. */
   position: number | null;
+  /** The tunnel this one is the backup of (from a second entry server), and the one that is its backup. */
+  backupOf: string | null;
+  backup: string | null;
   /** Seconds the link has been up this time; null while it is down. */
   uptime: number | null;
   entry?: Side;
@@ -31,7 +34,7 @@ export interface Tunnel {
   paired: boolean;
   state: TunnelState;
   transport: string;
-  /** An auto tunnel: the transport its sessions use right now. */
+  /** An auto or multi tunnel: the transport(s) its sessions use right now. */
   via: string | null;
   profile: string;
   /** The cipher setting (`auto` when an older agent does not say). */
@@ -41,7 +44,7 @@ export interface Tunnel {
   connections: number;
   rtt: number | null;
   error: string | null;
-  /** The entry side's health probe (Wormhole 2.4 and newer). */
+  /** The entry side's health probe. */
   probe: ProbeStatus | null;
   /** With mux: streams in use and the most the connections take, on the fuller side. */
   capacity: { streams: number; max: number } | null;
@@ -103,13 +106,16 @@ export function pairTunnels(servers: ServerInfo[]): Tunnel[] {
       label: meta?.label || null,
       title: meta?.label || name,
       position: meta?.position ?? null,
+      backupOf: meta?.backup_of && meta.backup_of !== name && byName.has(meta.backup_of) ? meta.backup_of : null,
+      backup: null,
       uptime: connected ? entry?.tunnel.status?.peer.connected_secs ?? exit?.tunnel.status?.peer.connected_secs ?? null : null,
       entry,
       exit,
       paired: !!entry && !!exit,
       state,
       transport: any.tunnel.transport,
-      via: entry?.tunnel.status?.peer.transport ?? exit?.tunnel.status?.peer.transport ?? null,
+      // (A tunnel of one transport with several addresses names it too: nothing to show.)
+      via: ["auto", "multi"].includes(any.tunnel.transport) ? entry?.tunnel.status?.peer.transport ?? exit?.tunnel.status?.peer.transport ?? null : null,
       profile: any.tunnel.profile,
       encryption: any.tunnel.encryption || "auto",
       rate: state === "up" ? entry?.tunnel.rate_mbps ?? exit?.tunnel.rate_mbps ?? 0 : 0,
@@ -125,7 +131,16 @@ export function pairTunnels(servers: ServerInfo[]): Tunnel[] {
   });
   // The arranged ones first, in their order; the others after them, as the servers list them.
   const at = (x: Tunnel) => x.position ?? Number.MAX_SAFE_INTEGER;
-  return list.map((x, i) => [x, i] as const).sort(([a, i], [b, j]) => at(a) - at(b) || i - j).map(([x]) => x);
+  const sorted = list.map((x, i) => [x, i] as const).sort(([a, i], [b, j]) => at(a) - at(b) || i - j).map(([x]) => x);
+  // A backup comes right after its tunnel, wherever that is.
+  const spare = new Map(sorted.filter((x) => x.backupOf).map((x) => [x.backupOf!, x]));
+  for (const x of sorted) x.backup = spare.get(x.name)?.name ?? null;
+  return withBackups(sorted.filter((x) => !x.backupOf), sorted);
+}
+
+/** These tunnels, each followed by its backup out of `all`. */
+export function withBackups(mains: Tunnel[], all: Tunnel[]): Tunnel[] {
+  return mains.flatMap((x) => [x, ...all.filter((b) => b.name === x.backup)]);
 }
 
 /** "12.3 Mbit/s" style numbers: Mbps below a gigabit. */

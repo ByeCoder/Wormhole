@@ -19,45 +19,276 @@ const BACKOFF_MIN: Duration = Duration::from_millis(500);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
 /// A session that closes sooner than this after connecting counts as a failed attempt.
 const MIN_HEALTHY: Duration = Duration::from_secs(1);
+/// A session that drops unexpectedly sooner than this adds a strike to its transport.
+const SHORT_SESSION: Duration = Duration::from_secs(30);
+/// Time between automatic decay steps of a transport's strike counter once it stays up.
+const STRIKE_DECAY: Duration = Duration::from_secs(20);
+/// Simultaneous drops of sessions on the same transport within this window count once.
+const STRIKE_DEBOUNCE: Duration = Duration::from_secs(1);
 /// How often a waiting `open` looks again (a full session may have freed a slot).
 const RETRY: Duration = Duration::from_millis(100);
+/// Round trips below this weigh the same: on a LAN or loopback the differences are noise,
+/// and sessions there are chosen by how busy they are alone.
+const RTT_FLOOR: Duration = Duration::from_millis(5);
+/// Warmup age during which an unmeasured session is scored cautiously when measured ones exist.
+const WARMUP_WINDOW: Duration = Duration::from_secs(4);
+/// Minimum elapsed window before refreshing a transport's recent throughput sample.
+const RATE_WINDOW: Duration = Duration::from_millis(500);
 
-/// The live sessions of one tunnel. New streams go to the least busy one.
+/// A stream opened from a [`SessionPool`], paired with the pool's id for the session it
+/// came from so early transport failures can penalize that session and retry elsewhere.
+#[derive(Debug)]
+pub struct PooledStream {
+    pub stream: SessionStream,
+    pub session_id: u64,
+}
+
+struct PoolEntry {
+    id: u64,
+    session: Arc<Session>,
+    added_at: Instant,
+    /// Per-session strikes from early stream drops before the session itself has closed.
+    local_strikes: u32,
+}
+
+/// Rolling health & throughput memory for one transport name in a `multi` or `spread` pool.
+struct TransportHealth {
+    name: &'static str,
+    strikes: u32,
+    last_strike: Option<Instant>,
+    last_bytes: u64,
+    last_sampled: Instant,
+    /// Smoothed payload rate in bytes/sec across this transport's sessions.
+    ewma_bps: u64,
+}
+
+impl TransportHealth {
+    fn new(name: &'static str, now: Instant) -> Self {
+        Self {
+            name,
+            strikes: 0,
+            last_strike: None,
+            last_bytes: 0,
+            last_sampled: now,
+            ewma_bps: 0,
+        }
+    }
+
+    fn add_strike(&mut self, now: Instant) {
+        self.decay(now);
+        if self
+            .last_strike
+            .is_some_and(|at| now.saturating_duration_since(at) < STRIKE_DEBOUNCE)
+        {
+            return;
+        }
+        self.strikes = (self.strikes + 1).min(6);
+        self.last_strike = Some(now);
+    }
+
+    fn decay(&mut self, now: Instant) {
+        let Some(at) = self.last_strike else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed >= STRIKE_DECAY {
+            let steps = (elapsed.as_secs() / STRIKE_DECAY.as_secs()) as u32;
+            self.strikes = self.strikes.saturating_sub(steps);
+            if self.strikes == 0 {
+                self.last_strike = None;
+            } else {
+                self.last_strike = Some(at + STRIKE_DECAY.saturating_mul(steps));
+            }
+        }
+    }
+
+    fn update_throughput(&mut self, total_bytes: u64, now: Instant) {
+        let dt = now.saturating_duration_since(self.last_sampled);
+        if dt < RATE_WINDOW {
+            return;
+        }
+        let delta = total_bytes.saturating_sub(self.last_bytes);
+        let sample_bps = (delta as f64 / dt.as_secs_f64()) as u64;
+        self.ewma_bps = if self.ewma_bps == 0 {
+            sample_bps
+        } else {
+            (self.ewma_bps * 3 + sample_bps) / 4
+        };
+        self.last_bytes = total_bytes;
+        self.last_sampled = now;
+    }
+
+    /// Penalty multiplier in hundredths (`100` = `1.0x`).
+    fn penalty_pct(&mut self, now: Instant) -> u64 {
+        self.decay(now);
+        strike_penalty_pct(self.strikes)
+    }
+
+    /// Throughput affinity multiplier in hundredths (`85..=100`): transports actively
+    /// sustaining higher bandwidth pull proportionally more concurrent streams so total
+    /// multi-transport throughput grows.
+    fn throughput_pct(&self) -> u64 {
+        match self.ewma_bps {
+            b if b >= 4 * 1024 * 1024 => 85,
+            b if b >= 1024 * 1024 => 90,
+            b if b >= 256 * 1024 => 95,
+            _ => 100,
+        }
+    }
+}
+
+fn strike_penalty_pct(strikes: u32) -> u64 {
+    match strikes {
+        0 => 100,
+        1 => 250,
+        2 => 650,
+        3 => 1600,
+        _ => 3200,
+    }
+}
+
+#[derive(Default)]
+struct PoolState {
+    next_id: u64,
+    entries: Vec<PoolEntry>,
+    health: Vec<TransportHealth>,
+}
+
+impl PoolState {
+    fn health_mut(&mut self, name: &'static str, now: Instant) -> &mut TransportHealth {
+        if let Some(pos) = self.health.iter().position(|h| h.name == name) {
+            return &mut self.health[pos];
+        }
+        self.health.push(TransportHealth::new(name, now));
+        self.health.last_mut().expect("just pushed")
+    }
+
+    /// Removes closed sessions and records strikes for any that died unexpectedly soon.
+    fn reap(&mut self, now: Instant) {
+        let mut dropped_transports = Vec::new();
+        self.entries.retain(|entry| {
+            if !entry.session.is_closed() {
+                return true;
+            }
+            if !entry.session.closed_locally()
+                && now.saturating_duration_since(entry.added_at) < SHORT_SESSION
+            {
+                if let Some(name) = entry.session.transport() {
+                    dropped_transports.push(name);
+                }
+            }
+            false
+        });
+        for name in dropped_transports {
+            self.health_mut(name, now).add_strike(now);
+        }
+    }
+}
+
+/// The live sessions of one tunnel. New streams are balanced with fuzzy multi-metric
+/// scoring across all healthy sessions and transports.
 #[derive(Default)]
 pub struct SessionPool {
-    sessions: Mutex<Vec<Arc<Session>>>,
+    state: Mutex<PoolState>,
     added: Notify,
 }
 
 impl SessionPool {
-    fn lock(&self) -> MutexGuard<'_, Vec<Arc<Session>>> {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn add(&self, session: Arc<Session>) {
         {
-            let mut sessions = self.lock();
-            sessions.retain(|s| !s.is_closed());
-            sessions.push(session);
+            let now = Instant::now();
+            let mut st = self.lock();
+            st.reap(now);
+            st.next_id += 1;
+            let id = st.next_id;
+            if let Some(name) = session.transport() {
+                let _ = st.health_mut(name, now);
+            }
+            st.entries.push(PoolEntry {
+                id,
+                session,
+                added_at: now,
+                local_strikes: 0,
+            });
         }
         self.added.notify_waiters();
     }
 
     /// Sessions that currently take new streams.
     pub fn available(&self) -> usize {
-        self.lock().iter().filter(|s| !s.is_draining()).count()
+        let now = Instant::now();
+        let mut st = self.lock();
+        st.reap(now);
+        st.entries
+            .iter()
+            .filter(|e| !e.session.is_draining())
+            .count()
     }
 
-    /// Opens a stream on the live session with the fewest streams, waiting until
-    /// `deadline` for one to become available. When none did because every session was
-    /// full, the error is [`is_full`].
+    /// Whether there is at least one live, non-draining session not in `exclude`.
+    pub fn has_alternative(&self, exclude: &[u64]) -> bool {
+        let now = Instant::now();
+        let mut st = self.lock();
+        st.reap(now);
+        st.entries
+            .iter()
+            .any(|e| !exclude.contains(&e.id) && !e.session.is_draining())
+    }
+
+    /// Whether `session_id` has had an unanswered ping and total receive silence for at
+    /// least `limit`.
+    pub fn is_session_stalled(&self, session_id: u64, limit: Duration) -> bool {
+        let st = self.lock();
+        st.entries
+            .iter()
+            .find(|e| e.id == session_id)
+            .is_some_and(|e| {
+                e.session.is_closed() || e.session.stalled_for().is_some_and(|d| d >= limit)
+            })
+    }
+
+    /// Records that a stream on `session_id` failed due to a session/transport drop before
+    /// delivering data, so subsequent streams steer away from that session and transport.
+    pub fn report_stream_failure(&self, session_id: u64) {
+        let now = Instant::now();
+        let mut st = self.lock();
+        let mut transport = None;
+        if let Some(entry) = st.entries.iter_mut().find(|e| e.id == session_id) {
+            entry.local_strikes = (entry.local_strikes + 1).min(6);
+            transport = entry.session.transport();
+        }
+        if let Some(name) = transport {
+            st.health_mut(name, now).add_strike(now);
+        }
+    }
+
+    /// Opens a stream on the best available live session, waiting until `deadline` for one
+    /// to become available. When none did because every session was full, the error is
+    /// [`is_full`].
     pub async fn open(&self, syn: Bytes, deadline: Instant) -> io::Result<SessionStream> {
+        self.open_tracked(syn, deadline, &[])
+            .await
+            .map(|p| p.stream)
+    }
+
+    /// Like [`Self::open`], returning the session's pool id and skipping any session ids
+    /// listed in `exclude` (unless no other session arrives before `deadline`).
+    pub async fn open_tracked(
+        &self,
+        syn: Bytes,
+        deadline: Instant,
+        exclude: &[u64],
+    ) -> io::Result<PooledStream> {
         loop {
             let added = self.added.notified();
             tokio::pin!(added);
             added.as_mut().enable();
-            let streams = match self.try_open(&syn) {
-                Ok(stream) => return Ok(stream),
+            let streams = match self.try_open(&syn, exclude) {
+                Ok(opened) => return Ok(opened),
                 Err(streams) => streams,
             };
             if Instant::now() >= deadline {
@@ -75,35 +306,90 @@ impl SessionPool {
 
     /// `Err(Some(streams))`: there are sessions, but none took the stream (they carry
     /// `streams` in all); `Err(None)`: there is no session to try.
-    fn try_open(&self, syn: &Bytes) -> Result<SessionStream, Option<usize>> {
-        let mut sessions = self.lock();
-        sessions.retain(|s| !s.is_closed());
-        let mut candidates: Vec<(usize, Option<u64>, &Arc<Session>)> = sessions
+    fn try_open(&self, syn: &Bytes, exclude: &[u64]) -> Result<PooledStream, Option<usize>> {
+        let now = Instant::now();
+        let mut st = self.lock();
+        st.reap(now);
+
+        // Refresh transport throughput samples first.
+        let mut samples = Vec::new();
+        for entry in &st.entries {
+            if let (Some(name), Some(bytes)) =
+                (entry.session.transport(), entry.session.transport_bytes())
+            {
+                if !samples.iter().any(|(n, _)| *n == name) {
+                    samples.push((name, bytes));
+                }
+            }
+        }
+        for (name, bytes) in samples {
+            st.health_mut(name, now).update_throughput(bytes, now);
+        }
+
+        let slowest = st
+            .entries
             .iter()
-            .filter(|s| !s.is_draining())
-            .map(|s| (s.stream_count(), rtt_micros(s), s))
-            .collect();
-        // Least expected wait first: streams it carries, weighed by its round trip. On
-        // sessions of one transport the round trips are about the same and this is the
-        // least busy one; over several transports (`mux.spread`) a faster path takes
-        // proportionally more, and one that queues (its pings come back late) fewer.
-        // A session not measured yet counts as the slowest measured one.
-        let slowest = candidates.iter().filter_map(|c| c.1).max().unwrap_or(1);
-        candidates.sort_by_key(|(streams, rtt, _)| {
-            let weighed = (*streams as u64 + 1).saturating_mul(rtt.unwrap_or(slowest));
-            (weighed, *streams)
-        });
-        let streams = (!candidates.is_empty()).then(|| candidates.iter().map(|c| c.0).sum());
+            .filter(|e| !exclude.contains(&e.id) && !e.session.is_draining())
+            .filter_map(|e| rtt_micros(&e.session))
+            .max();
+
+        let mut candidates: Vec<(u128, usize, u64, Arc<Session>)> = Vec::new();
+        for i in 0..st.entries.len() {
+            if exclude.contains(&st.entries[i].id) || st.entries[i].session.is_draining() {
+                continue;
+            }
+            let id = st.entries[i].id;
+            let session = st.entries[i].session.clone();
+            let added_at = st.entries[i].added_at;
+            let local_strikes = st.entries[i].local_strikes;
+            let streams = session.stream_count();
+            let measured = rtt_micros(&session);
+            // Brand-new unmeasured sessions warm up cautiously at 1.5x of the slowest
+            // measured RTT so a freshly reconnected flapping link never grabs a burst.
+            let rtt = match (measured, slowest) {
+                (Some(r), _) => r,
+                (None, Some(max_r))
+                    if now.saturating_duration_since(added_at) < WARMUP_WINDOW =>
+                {
+                    max_r.saturating_mul(3) / 2
+                }
+                (None, Some(max_r)) => max_r,
+                (None, None) => RTT_FLOOR.as_micros() as u64,
+            };
+
+            let (transport_penalty, bw_pct) = match session.transport() {
+                Some(name) => {
+                    let h = st.health_mut(name, now);
+                    (h.penalty_pct(now), h.throughput_pct())
+                }
+                None => (100, 100),
+            };
+            let penalty = transport_penalty.max(strike_penalty_pct(local_strikes));
+            // Fuzzy jitter (±15 %: 850..=1150 / 1000) spreads concurrent bursts smoothly
+            // across all healthy transports while still guaranteeing an idle session (load
+            // 100 * 1150 = 115_000) beats a busy equal-RTT session (load 200 * 850 = 170_000).
+            let fuzzy = 850 + u128::from(random_below(301).unwrap_or(150));
+            let load = (streams as u128) * 100 + 100;
+            let score = load
+                .saturating_mul(u128::from(rtt))
+                .saturating_mul(u128::from(penalty))
+                .saturating_mul(u128::from(bw_pct))
+                .saturating_mul(fuzzy);
+            candidates.push((score, streams, id, session));
+        }
+
+        candidates.sort_by_key(|(score, streams, _, _)| (*score, *streams));
+        let streams = (!candidates.is_empty()).then(|| candidates.iter().map(|c| c.1).sum());
         candidates
             .into_iter()
-            .find_map(|(_, _, s)| s.open(syn.clone()).ok())
+            .find_map(|(_, _, session_id, s)| {
+                s.open(syn.clone())
+                    .ok()
+                    .map(|stream| PooledStream { stream, session_id })
+            })
             .ok_or(streams)
     }
 }
-
-/// Round trips below this weigh the same: on a LAN or loopback the differences are noise,
-/// and sessions there are chosen by how busy they are alone.
-const RTT_FLOOR: Duration = Duration::from_millis(5);
 
 /// A session's round trip to weigh it by, in microseconds (at least [`RTT_FLOOR`]), once
 /// it has one.
@@ -238,6 +524,7 @@ mod tests {
     use super::*;
     use crate::mux::tests::config;
     use crate::mux::{MuxSession, Side};
+    use crate::session::Via;
 
     fn session_pair() -> (Arc<Session>, MuxSession) {
         let (a, b) = tokio::io::duplex(64 * 1024);
@@ -245,6 +532,12 @@ mod tests {
             Arc::new(Session::Kmux(MuxSession::new(a, Side::Client, config()))),
             MuxSession::new(b, Side::Server, config()),
         )
+    }
+
+    fn named_pair(name: &'static str) -> (Arc<Session>, MuxSession) {
+        let (s, peer) = session_pair();
+        s.set_via(Via::accepted(name));
+        (s, peer)
     }
 
     #[tokio::test]
@@ -280,6 +573,41 @@ mod tests {
         assert!(!is_full(&err), "no session is not a full session");
         assert_eq!(pool.available(), 0);
         drop((first, second));
+    }
+
+    #[tokio::test]
+    async fn flapping_transport_is_penalized_and_healthy_transports_share_load() {
+        let pool = SessionPool::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // `ws` connects and drops twice (peer closes it, not closed_locally).
+        for _ in 0..2 {
+            let (flaky, peer) = named_pair("ws");
+            pool.add(flaky.clone());
+            drop(peer);
+            flaky.closed().await;
+            let _ = pool.available();
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+
+        // Now `ws` reconnects alongside healthy `tcpmux` and `kcp`.
+        let (ws, _ws_peer) = named_pair("ws");
+        let (tcp, _tcp_peer) = named_pair("tcpmux");
+        let (kcp, _kcp_peer) = named_pair("kcp");
+        pool.add(ws.clone());
+        pool.add(tcp.clone());
+        pool.add(kcp.clone());
+
+        let mut held = Vec::new();
+        for _ in 0..10 {
+            held.push(pool.open(Bytes::from_static(b"t"), deadline).await.unwrap());
+        }
+        // Both healthy transports share the burst, while flapping `ws` (6.5x penalty) is
+        // avoided while healthy capacity exists.
+        assert!(tcp.stream_count() >= 3, "tcp={}", tcp.stream_count());
+        assert!(kcp.stream_count() >= 3, "kcp={}", kcp.stream_count());
+        assert!(ws.stream_count() <= 1, "ws={}", ws.stream_count());
+        drop(held);
     }
 
     #[tokio::test]

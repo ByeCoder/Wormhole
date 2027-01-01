@@ -487,33 +487,63 @@ through, or where a way that worked stops working. The listening side opens all 
 | `tcpmux` | TCP, the tunnel's port |
 | `kcp` | UDP, the same port number |
 | `ws` | TCP, the next port (the WebSocket path is made from the token) |
+| `quic` | UDP, the next port, always [sealed](#quic) |
+| `wss` | TCP, two ports after (the same path as `ws`) |
 
-The dialing side tries them in this order and uses the first that gets through. When a way does
-not answer within two seconds the next one is tried beside it, so a silent network costs seconds.
-It always multiplexes and pings every 2 seconds (`tunnel.mux.ping_interval_secs` changes it), so
-a link that goes quiet is dropped after about 4 seconds and made again over whichever way gets
-through.
-
-It needs the three ports open on the listening side; if the UDP or `ws` port cannot be bound,
-that transport is left out (and logged), and `tcpmux` must bind. `[tunnel.kcp]` applies to its
-KCP part; `[tunnel.ws]` and `[tunnel.tls]` are not used.
-
-### More than one address
-
-From 1.3.0 the dialing side can have up to four addresses of the other server, in the order you
-prefer them: its IPv6 and its IPv4, or its address on a [private network](networks.md) between the
-two. When IPv6 stops, the tunnel goes on over IPv4, and the other way round.
+The first three are what a tunnel uses unless you choose. From 1.5.0 the list is yours, with its
+order: in the panel under *More options*, *What smart uses, in order*. A new tunnel there starts
+with `tcpmux`, `kcp`, `ws` and `quic`, and `wss` is one press away; a tunnel made before keeps what
+it had. Every server of the tunnel has to run 1.5.0 or newer for `auto_transports`. In a config
+file, the same on both sides:
 
 ```toml
 [tunnel]
 transport = "auto"
+auto_transports = ["quic", "tcpmux", "wss"]
+```
+
+The `wss` of a smart tunnel needs no certificate from you: the listening side makes one when it
+starts, and the two sides prove themselves to each other with the token inside the connection.
+
+The dialing side tries them in the order of the list and uses the first that gets through. When a
+way does not answer within a second the next one is tried beside it, and the first of the list
+still wins if it gets through within two seconds, so a silent network costs seconds. It always
+multiplexes and pings every 2 seconds (`tunnel.mux.ping_interval_secs` changes it), so a link that
+goes quiet is dropped after about 4 seconds and made again over whichever way gets through.
+
+It needs these ports open on the listening side; one that is closed only takes that way out. If a
+port other than `tcpmux`'s cannot be bound, that transport is left out (and logged); `tcpmux` must
+bind. `[tunnel.kcp]` applies to its KCP part; `[tunnel.ws]` and `[tunnel.tls]` are not used.
+
+## More than one address
+
+The dialing side can have up to four addresses of the other server, in the order you prefer them:
+its IPv6 and its IPv4, or its address on a [private network](networks.md) between the two. When
+IPv6 stops, the tunnel goes on over IPv4, and the other way round. In the panel this is *Add a
+backup address*, next to the tunnel's address.
+
+```toml
+[tunnel]
+transport = "kcp"
 remote = "[2001:db8::5]:3080"
 fallback_remotes = ["203.0.113.5:3080", "10.77.0.2:3080"]
 ```
 
-Every transport is tried on the first address, then on the second, and so on. The listening side
-must listen on every address: `0.0.0.0:3080`, or `[::]:3080` when one of them is IPv6 (that takes
-IPv4 too). Only the dialing side needs 1.3.0.
+| Transport | More than one address |
+|---|---|
+| `auto` (*smart*) | yes, from 1.3.0 |
+| `tcpmux`, `ws`, `wss`, `kcp`, `quic`, `grpc`, `xhttp`, `shadowtls`, `dns` | yes, from 1.5.0, with mux on |
+| `paqet` | from 1.5.0, with mux on: public IPv4 addresses only |
+| `tcp` (no mux), `multi`, `spoof`, `icmp` | no, one address |
+
+The version is that of the dialing side; the other one needs nothing new. An `auto` tunnel prefers
+every transport on the first address to any on the second, and so on. They are tried side by side,
+so with the first address dead it is on the next one about 3 seconds later, however many transports
+it has. The listening side must listen on every address: `0.0.0.0:3080`, or `[::]:3080` when one of
+them is IPv6 (that takes IPv4 too).
+
+A tunnel with more than one address pings every 2 seconds, like *smart*, so it notices in about 4
+seconds that it has to move (`tunnel.mux.ping_interval_secs` changes it).
 
 A GRE, VXLAN, IPIP, Geneve or WireGuard link runs over the servers' own IPv4 or IPv6 addresses and
 stops when those do, so a link over IPv4 is no way out of a broken IPv4: keep an address of the
@@ -576,12 +606,20 @@ transports = ["tcp", "ws", "xhttp"]
 | `xhttp` | TCP 8445, the one after |
 
 Each transport takes the tunnel's port plus its place in the list, unless `ports` lists them
-(one per transport, all different). The dialing side keeps sessions over every one of them
-(`mux.connections` shared out over them, at least one each), and each new user connection or
-UDP flow goes to the session with the shortest expected wait, as with `spread`: a faster path
-takes more, and a path whose pings stop is avoided at once. When a network blocks one
-transport, its sessions close and the others carry on. The status shows them all, sorted,
-while they are up, for example `tcpmux+ws+xhttp`.
+(one per transport, all different). From 1.5.0 the dialing side keeps **at least two mux sessions
+per member** whenever `mux.connections >= 2` (sharing larger values across all members) so every
+healthy transport contributes full aggregate bandwidth, and scores sessions with **fuzzy
+multi-metric health**: smoothed RTT, RTT jitter (`rttvar`), in-flight unanswered pings,
+exponentially decaying recent drop strikes, a warmup caution penalty on brand-new sessions, a live
+throughput bonus, and `±15%` randomized jitter so concurrent video/reel bursts spread evenly across
+healthy paths instead of herding onto one link or getting stuck on a flapping transport.
+
+If a selected session drops or stalls for `3 s` before any response arrives, Wormhole transparently
+**replays up to `64 KiB` of the client's initial request** onto another healthy session without
+dropping the user's connection. Keepalives use an 8-slot in-flight ping ring with a `20 s`
+`idle_timeout`, avoiding false timeout kills under heavy video bursts while still quarantining
+truly dead paths within seconds. The status shows all live members sorted, for example
+`tcpmux+ws+xhttp`.
 
 - **What can be in the list:** two to eight of `tcp`, `tcpmux`, `ws`, `wss`, `quic`, `kcp`,
   `dns`, `grpc`, `xhttp` and `shadowtls`, each once. `tcp` is `tcpmux` here: a multi tunnel
@@ -589,7 +627,8 @@ while they are up, for example `tcpmux+ws+xhttp`.
   `spoof`, `icmp`) and `auto` cannot be members.
 - **Settings:** each member reads its own table as it would alone — `[tunnel.ws]` for `ws` /
   `wss` (one path for both), `[tunnel.tls]` for `wss`, `[tunnel.quic]` for `quic`,
-  `[tunnel.kcp]` for `kcp` and `dns`, `[tunnel.shadowtls]` for `shadowtls` — and a table that
+  `[tunnel.kcp]` for `kcp` and `dns`, `[tunnel.shadowtls]` for `shadowtls`, and
+  `[tunnel.sockopt]` on its TCP-based members — and a table that
   no member reads is refused. `encryption` applies to every member except `quic`, which
   has TLS 1.3 of its own. `mux.spread` belongs to `auto` and is refused here.
 - **Both sides** must have the same list (and `ports`). Open every port on the listening
@@ -603,34 +642,66 @@ Sample configs: `configs/entry-multi.toml`, `configs/exit-multi.toml`.
 
 ## `spoof`
 
-`transport = "spoof"` is `paqet` (KCP in synthetic IPv4 TCP over a raw socket) with one
-change: the **IP source address is forged**. It is for a Layer-3 whitelist firewall that
-only passes traffic claiming to come from a whitelisted address.
+`transport = "spoof"` is `paqet` (encrypted KCP over a raw IPv4 socket) with **mutual source-IP
+spoofing** and selectable carrier protocols, modeled on
+[`ParsaKSH/spoof-tunnel`](https://github.com/ParsaKSH/spoof-tunnel). It is for Layer-3 whitelist
+firewalls where servers may only receive traffic claiming to come from whitelisted IPv4 addresses or
+subnets.
 
 ```toml
 [tunnel]
 transport = "spoof"
-listen = "0.0.0.0:8090"       # acceptor: the real port it listens on
-# remote = "203.0.113.5:8090" # dialer: the peer's real address
+listen = "0.0.0.0:443"         # acceptor: the port (or ICMP identifier) it listens on
+# remote = "203.0.113.5:443"   # dialer: the peer's real IPv4 address and port
 
 [tunnel.spoof]
-spoof_ip      = "5.6.7.8"      # this side's forged source (or spoof_ips = [...] round-robin)
-peer_ip       = "203.0.113.9"  # the peer's real address (required on the listening side)
-# peer_spoof_ip = "9.10.11.12"  # optional receive filter (the source the peer forges)
-# port        = 443             # optional forged TCP source port (default: the real port)
+spoof_ip      = "5.6.7.0/24"   # single IPv4, A-B range, or CIDR (or spoof_ips = [...] / spoof_ips_file)
+peer_ip       = "203.0.113.9"  # the peer's real IPv4 address (required on the listening side)
+# peer_spoof_ip = "9.10.11.0/24" # optional receive filter (IPv4, range, or CIDR)
+# protocol      = "tcp"        # tcp (SYN, default), udp, icmp, icmpv6 (proto 58), or tcp-ack
+# send_protocol = "tcp"        # optional directional carrier override (e.g. tcp one way …
+# recv_protocol = "icmpv6"     # … and icmpv6 or udp back)
+# recv_port     = 35001        # dialer only: separate local receive port (avoids port 443 conflicts)
+# peer_port     = 35001        # acceptor only: matches the dialer's recv_port
+# port          = 443          # optional forged TCP/UDP source port (default: the receive port)
 ```
 
-Each side sends packets with a forged source to the other's **real** address; the reply
-comes back with the other's forged source. Every packet is still encrypted and
-authenticated with the token, so a forged packet from anyone else is dropped; the
-`peer_spoof_ip` filter is only an optimisation.
+Each side sends packets with a forged whitelisted source IP (cycled round-robin across your list,
+ranges, or CIDRs) to the other server's **real** IPv4 address; replies come back with the other's
+forged source IP. Every packet is still encrypted and authenticated with the tunnel token, so stray
+or third-party forged packets are dropped immediately.
 
-It needs three things most setups lack, so test first: a network that permits egress
-source spoofing (most providers block it with BCP38/uRPF), Linux with root or CAP_NET_RAW,
-and IPv4. The listening side must be told the peer's real address (`peer_ip`), because a
-forged packet hides where it came from. `spoof` always multiplexes and reuses every
-`[tunnel.kcp]` setting for its wire. Needs 1.0.0 on both servers. Source spoofing violates
-most providers' terms of service.
+- **Carrier protocols & asymmetric paths (1.5.0+):** by default `protocol = "tcp"` sends **TCP SYN**
+  segments (`0x02`) with `DF = 0` and IPv4 fragmentation when needed, so stateful middleboxes do not
+  drop unestablished `ACK` packets and `< 1500` MTU links do not blackhole ICMP `Fragmentation
+  Needed` replies to the forged IP. You can also choose `udp`, `icmp`, `icmpv6` (ICMPv6 Echo
+  Request, IP protocol `58`, carried directly inside IPv4), or `tcp-ack`, and set different
+  `send_protocol` / `recv_protocol` per direction when a firewall filters protocols asymmetrically.
+- **No port collision with `[[forward]]` (1.5.0+):** when an entry server forwards port `443` for
+  users and also dials an exit `spoof` listener on `443`, set `recv_port = 35001` on the dialer (and
+  `peer_port = 35001` on the listener, or fill **Dialer receive port** once in the panel). All
+  `mux.connections` sessions share that single carrier socket cleanly by KCP conversation ID.
+- **Automatic firewall & `rp_filter` management:** Wormhole installs scoped `iptables` rules
+  (`CT --notrack`, `INPUT ACCEPT`, and kernel `RST` / `SYN,ACK` / `ICMP echo-reply` suppression so
+  forged whitelisted hosts never get flooded with kernel resets) and temporarily relaxes Linux
+  strict reverse-path filtering (`rp_filter`), restoring everything on shutdown.
+- **Built-in IP scanner (`wormhole spoof-scan`, 1.5.0+):** before building the tunnel, test which
+  candidate IPs or `/24` subnets actually pass unspoofed/un-NATed between your two servers:
+
+```bash
+# 1. On the receiving server:
+sudo wormhole spoof-scan recv --protocol tcp --port 8090 --timeout 30 --save /etc/wormhole/spoof-ok.txt
+
+# 2. On the sending server (file or inline IP / A-B range / CIDR):
+sudo wormhole spoof-scan send --sources 5.6.7.0/24 --dst RECEIVER_REAL_IP --protocol tcp --port 8090
+```
+
+  Run it in the reverse direction as well, then pass `--save`'s file to `spoof_ips_file` or paste
+  its lines directly into the panel.
+
+Requires a network that permits egress source spoofing (most providers block it with BCP38/uRPF),
+Linux with root or `CAP_NET_RAW`, IPv4, and Wormhole 1.5.0+ on both servers for ranges/CIDRs,
+carrier protocols, and `recv_port`. Source spoofing violates most providers' terms of service.
 
 ## Separate download
 
@@ -711,7 +782,8 @@ bandwidth when the ISP allows incoming/direct connections to the exit on that po
    base64 subscription blocks that sets the entry address for upload, injects
    `extra.downloadSettings` pointing at the exit server (preserving your TLS/REALITY parameters,
    XHTTP path/host/headers and upgrading `mode=stream-one` to `auto`), and gives you the converted
-   links in one click.
+   links in one click. From 1.5.0 every tunnel also has a dedicated **Half tunnel** tab with a live
+   **Check the download path** button; see [Half tunnel](direct-download.md).
 
 ## Modes and transports
 

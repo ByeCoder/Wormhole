@@ -558,6 +558,7 @@ impl Agent {
             Request::NetPmtu { remote } => to_json(&crate::wire::PmtuReply {
                 mtu: self.net.path_mtu(&remote).await,
             }),
+            Request::TcpReach { host, port } => to_json(&manage::reach(&host, port).await),
             Request::BenchListen {
                 token,
                 transport,

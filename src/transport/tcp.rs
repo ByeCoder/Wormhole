@@ -1,13 +1,15 @@
 //! Plain TCP transport.
 
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 
 use socket2::{SockRef, TcpKeepalive};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{lookup_host, TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
 
-use crate::config::Tuning;
+use super::sockopt;
+use crate::config::{SockoptConfig, Tuning};
 
 pub struct TcpTransportListener {
     inner: TcpListener,
@@ -17,7 +19,7 @@ pub struct TcpTransportListener {
 impl TcpTransportListener {
     pub async fn bind(addr: &str, tuning: &Tuning) -> io::Result<Self> {
         Ok(Self {
-            inner: TcpListener::bind(addr).await?,
+            inner: listen(addr, tuning).await?,
             tuning: tuning.clone(),
         })
     }
@@ -47,7 +49,8 @@ impl TcpTransportDialer {
     }
 
     pub async fn dial(&self) -> io::Result<TcpStream> {
-        let stream = connect(&self.addr, &self.tuning).await?;
+        let open = dial(&self.addr, self.tuning.sockopt.as_deref());
+        let stream = in_time(&self.addr, &self.tuning, open).await?;
         tune_tunnel_socket(&stream, &self.tuning)?;
         Ok(stream)
     }
@@ -55,17 +58,79 @@ impl TcpTransportDialer {
 
 /// Connects to `addr` (resolved on every call) within the configured dial timeout.
 pub async fn connect(addr: &str, tuning: &Tuning) -> io::Result<TcpStream> {
-    let stream = timeout(tuning.dial_timeout, TcpStream::connect(addr))
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("connect to {addr} timed out"),
-            )
-        })??;
+    let stream = in_time(addr, tuning, TcpStream::connect(addr)).await?;
     stream.set_nodelay(tuning.nodelay)?;
     keep_alive(&stream, tuning)?;
     Ok(stream)
+}
+
+/// `open` (connecting to `addr`) within the configured dial timeout.
+async fn in_time(
+    addr: &str,
+    tuning: &Tuning,
+    open: impl Future<Output = io::Result<TcpStream>>,
+) -> io::Result<TcpStream> {
+    timeout(tuning.dial_timeout, open).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("connect to {addr} timed out"),
+        )
+    })?
+}
+
+/// Like [`TcpStream::connect`], with the options of `[tunnel.sockopt]` on the socket before
+/// it connects.
+async fn dial(addr: &str, options: Option<&SockoptConfig>) -> io::Result<TcpStream> {
+    let Some(options) = options else {
+        return TcpStream::connect(addr).await;
+    };
+    let mut last = None;
+    for addr in lookup_host(addr).await? {
+        let socket = open(addr, options)?;
+        match socket.connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(no_address))
+}
+
+/// Like [`TcpListener::bind`], with the options of `[tunnel.sockopt]` on the socket before it
+/// listens; the connections it accepts have them too.
+async fn listen(addr: &str, tuning: &Tuning) -> io::Result<TcpListener> {
+    let Some(options) = &tuning.sockopt else {
+        return TcpListener::bind(addr).await;
+    };
+    let mut last = None;
+    for addr in lookup_host(addr).await? {
+        let socket = open(addr, options)?;
+        // As `TcpListener::bind` does.
+        #[cfg(not(windows))]
+        socket.set_reuseaddr(true)?;
+        match socket.bind(addr).and_then(|()| socket.listen(1024)) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(no_address))
+}
+
+/// A TCP socket for `addr` with `options` set.
+fn open(addr: SocketAddr, options: &SockoptConfig) -> io::Result<TcpSocket> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    sockopt::apply(&SockRef::from(&socket), options)?;
+    Ok(socket)
+}
+
+fn no_address() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "could not resolve to any address",
+    )
 }
 
 /// TCP keepalive on a user's or a target's connection, so one whose other end vanished

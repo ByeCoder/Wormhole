@@ -138,7 +138,7 @@ export function App() {
         .then((r) => {
           if (!alive) return;
           misses = 0;
-          setServers(withMeta(r.servers, r.tunnel_meta));
+          setServers(withMeta(r.servers, r.tunnel_meta, r.tunnel_backups));
           setAgentsOn(r.agents);
           setLoaded(true);
           setLive({ state: "ok", at: Date.now() });

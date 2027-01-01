@@ -77,7 +77,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ByeCoder/Wormhole/main/scrip
 3. و تمام! 🎉
 
 
-## تو نسخهٔ ۱٫۴٫۰ چی اضافه شد؟ ✨
+## تو نسخهٔ ۱٫۵٫۰ چی اضافه شد؟ ✨
+
+- **ترنسپورت [`multi`](docs/fa/transports.md#multi) فازی بدون قطعی و تجمیع پهنای‌باند همهٔ مسیرها:** امتیازدهی فازی چندمعیاره (RTT، نوسان تأخیر، پینگ‌های در راه، جریمهٔ مسیرهای ناپایدار، پاداش گذردهی و لرزش `±۱۵٪`)، بازپخش خودکار تا `64 KiB` از درخواست آغازین در صورت قطعی یا قفل `۳` ثانیه‌ای (برای پخش بدون ایست اینستاگرام، ریلز و ویدیو)، حذف قطعی‌های کاذب keepalive، و نگه داشتن دست‌کم ۲ نشست روی هر عضو برای جمع شدن سرعت همهٔ مسیرهای سالم.
+- **[سرور پشتیبان ورودی](docs/fa/panel.md#سرور-پشتیبان)، انتخاب دلخواه پروتکل‌های [`smart`](docs/fa/transports.md#smart-auto) و [نشانی‌های پشتیبان](docs/fa/transports.md#بیش-از-یک-نشانی) برای همهٔ ترنسپورت‌های mux:** یک سرور ورودی دومِ همیشه وصل به همان خروجی جفت کن (با همگام‌سازی خودکار پورت‌ها، جابه‌جایی با یک کلیک و گزارش در تلگرام)، فهرست و ترتیب `tcpmux`، `kcp`، `ws`، ‏`quic` مهروموم‌شده و `wss` بی‌نیاز از گواهی رو تو `smart` بچین (`auto_transports`)، و به *هر* ترنسپورت mux تا چهار نشانی `fallback_remotes` بده.
+- **تنظیمات هستهٔ سوکت TCP ([`[tunnel.sockopt]`](docs/fa/configuration.md#tunnelsockopt))، [تست سرعت](docs/fa/speedtest.md) ۶۴ جریانی و تب [نیم‌تانل](docs/fa/direct-download.md):** تنظیم `mss`، ‏`congestion`، ‏`user_timeout_secs`، ‏`interface`، ‏`mark` و گزینه‌های خام `setsockopt` از داخل پنل؛ سنجش ظرفیت واقعی ۵ ثانیهٔ پایدار با ۶۴ جریان موازی ۱۵ ثانیه‌ای؛ و تبدیل و تست زندهٔ مسیر دانلود مستقیم XHTTP (`3x-ui` / Xray) در تب تازهٔ **نیم‌تانل**.
+- **بازطراحی کامل ترنسپورت [`spoof`](docs/fa/transports.md#spoof) (هم‌تراز با `ParsaKSH/spoof-tunnel`) و اسکنر `wormhole spoof-scan`:** پروتکل‌های حامل چندگانه و نامتقارن (`tcp` SYN، ‏`udp`، ‏`icmp`، ‏`icmpv6` پروتکل ۵۸ روی IPv4 و `tcp-ack`) با `DF = 0` و قطعه‌بندی IPv4، پشتیبانی فشرده از بازهٔ `A-B` و CIDR و فایل، اشتراک سوکت `SpoofDialMux`، پورت دریافت جدا (`recv_port` / `peer_port`)، سرکوب `RST` / `SYN,ACK` / `ICMP echo-reply` هسته و تنظیم خودکار `rp_filter`، به‌همراه `wormhole spoof-scan recv` / `send`.
+
+### اضافه‌شده در ۱٫۴٫۰
 
 - **[استفاده از دانلود مجزا](docs/fa/transports.md#دانلود-مجزا) (*Use separate download*) — هم داخل تانل‌های کرم‌چاله و هم مستقیم از خروجی (`3x-ui` / Xray XHTTP):**
   - **جداسازی مسیر آپلود و دانلود بین دو سرور:** تیک **استفاده از دانلود مجزا** رو روی هر ترنسپورت تک‌اتصالی (`tcp`، `tcpmux`، `ws`، `wss`، `kcp`، `paqet`، `spoof`، `icmp`، `dns`، `grpc`، `xhttp`، `shadowtls`) بزن تا آپلود (`ورودی ← خروجی`) و دانلود (`خروجی ← ورودی`) از دو اتصال جفت‌شده برن — روی همون پورت، یا با آی‌پی، پورت و ترنسپورت جدا برای دانلود (مثلاً آپلود از راه CDN با `xhttp`/`wss` و دانلود مستقیم با `tcpmux`/`kcp`).
@@ -117,7 +124,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ByeCoder/Wormhole/main/scrip
 | [اسکریپت مدیر](https://byecoder.github.io/Wormhole/fa/docs/manager/) | نصب، آپدیت، منو |
 | [ترنسپورت‌ها](https://byecoder.github.io/Wormhole/fa/docs/transports/) · [کدوم یکی؟](https://byecoder.github.io/Wormhole/fa/docs/how-it-works/) · [Paqet](https://byecoder.github.io/Wormhole/fa/docs/paqet/) | انتخاب و تنظیم |
 | [مرجع تنظیمات](https://byecoder.github.io/Wormhole/fa/docs/configuration/) | همهٔ تنظیم‌ها با پیش‌فرض و محدوده |
-| [UDP و بازی](https://byecoder.github.io/Wormhole/fa/docs/udp-and-games/) · [VPNها](https://byecoder.github.io/Wormhole/fa/docs/vpn/) · [CDN](https://byecoder.github.io/Wormhole/fa/docs/cdn/) | راه‌اندازی‌های خاص |
+| [UDP و بازی](https://byecoder.github.io/Wormhole/fa/docs/udp-and-games/) · [نیم‌تانل](https://byecoder.github.io/Wormhole/fa/docs/direct-download/) · [VPNها](https://byecoder.github.io/Wormhole/fa/docs/vpn/) · [CDN](https://byecoder.github.io/Wormhole/fa/docs/cdn/) | راه‌اندازی‌های خاص |
 | [بدون GitHub](https://byecoder.github.io/Wormhole/fa/docs/offline/) · [عیب‌یابی](https://byecoder.github.io/Wormhole/fa/docs/troubleshooting/) · [امنیت](https://byecoder.github.io/Wormhole/fa/docs/security/) | کار آفلاین و عیب‌یابی |
 | [تغییرات](docs/fa/CHANGELOG.md) | هر نسخه چی عوض شد |
 

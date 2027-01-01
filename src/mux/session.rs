@@ -174,10 +174,15 @@ struct State {
     incoming: Option<mpsc::UnboundedSender<(MuxStream, Bytes)>>,
     last_recv: Instant,
     ping_seq: u64,
-    /// The latest ping not answered yet, and when it went out.
-    ping_sent: Option<(u64, Instant)>,
+    /// Recent in-flight pings `(seq, sent_at)` so delayed pongs past the next ping tick
+    /// still measure true RTT instead of being overwritten.
+    pings: [Option<(u64, Instant)>; 8],
+    /// When the oldest still-unanswered ping went out (`None` when all pings are answered).
+    unanswered_since: Option<Instant>,
     /// Smoothed round-trip time from ping to pong (7/8 old, 1/8 new, as TCP's SRTT).
     srtt: Option<Duration>,
+    /// Smoothed round-trip variance (3/4 old, 1/4 |srtt - sample|, as TCP's RTTVAR).
+    rttvar: Option<Duration>,
     /// Datagrams to send, all streams, oldest first; `dgram_bytes` counts them with
     /// their frame headers.
     dgrams: VecDeque<(u32, Bytes)>,
@@ -258,8 +263,10 @@ impl Shared {
                 incoming,
                 last_peer_id,
                 goaway,
-                ping_sent,
+                pings,
+                unanswered_since,
                 srtt,
+                rttvar,
                 ..
             } = &mut *st;
             match h.kind {
@@ -380,11 +387,27 @@ impl Shared {
                     // Every peer echoes the ping's 8 bytes (our sequence number), so this
                     // measures the round trip against old peers too.
                     let seq = u64::from_be_bytes(payload[..8].try_into().unwrap());
-                    if let Some((sent_seq, at)) = *ping_sent {
+                    let slot = (seq as usize) % pings.len();
+                    if let Some((sent_seq, at)) = pings[slot] {
                         if sent_seq == seq {
                             let sample = at.elapsed();
-                            *srtt = Some(srtt.map_or(sample, |old| (old * 7 + sample) / 8));
-                            *ping_sent = None;
+                            match (*srtt, *rttvar) {
+                                (Some(old), Some(var)) => {
+                                    let diff = old.abs_diff(sample);
+                                    *rttvar = Some((var * 3 + diff) / 4);
+                                    *srtt = Some((old * 7 + sample) / 8);
+                                }
+                                _ => {
+                                    *srtt = Some(sample);
+                                    *rttvar = Some(sample / 2);
+                                }
+                            }
+                            for entry in pings.iter_mut() {
+                                if entry.is_some_and(|(s, _)| s <= seq) {
+                                    *entry = None;
+                                }
+                            }
+                            *unanswered_since = pings.iter().flatten().map(|(_, t)| *t).min();
                         }
                     }
                 }
@@ -668,8 +691,10 @@ impl MuxSession {
                 incoming: Some(tx),
                 last_recv: Instant::now(),
                 ping_seq: 0,
-                ping_sent: None,
+                pings: [None; 8],
+                unanswered_since: None,
                 srtt: None,
+                rttvar: None,
                 dgrams: VecDeque::new(),
                 dgram_bytes: 0,
                 dgram_turn: false,
@@ -842,13 +867,31 @@ impl MuxSession {
     }
 
     /// The round trip to weigh this session by when choosing one for a new stream: the
-    /// smoothed one, or longer while a ping has gone unanswered for longer than that (a
-    /// path that just stalled is avoided at once, before the ping timeout closes it).
-    /// `None` until the first pong.
+    /// smoothed RTT plus jitter (`srtt + 2 * rttvar`), or steeply higher while a ping has
+    /// gone unanswered past that (a path that just stalled is avoided at once, long before
+    /// its silence limit closes open streams). `None` until the first pong.
     pub fn load_rtt(&self) -> Option<Duration> {
         let st = self.shared.lock();
         let srtt = st.srtt?;
-        Some(st.ping_sent.map_or(srtt, |(_, at)| srtt.max(at.elapsed())))
+        let jittered = srtt.saturating_add(st.rttvar.unwrap_or_default().saturating_mul(2));
+        let Some(since) = st.unanswered_since else {
+            return Some(jittered);
+        };
+        let wait = since.elapsed();
+        if wait <= jittered {
+            Some(jittered)
+        } else {
+            let overdue = wait.saturating_sub(jittered);
+            Some(wait.saturating_add(overdue.saturating_mul(2)))
+        }
+    }
+
+    /// How long both an unanswered ping and total receive silence have lasted together;
+    /// `None` while pings are answered or any frames are still arriving.
+    pub fn stalled_for(&self) -> Option<Duration> {
+        let st = self.shared.lock();
+        let since = st.unanswered_since?;
+        Some(since.elapsed().min(st.last_recv.elapsed()))
     }
 
     /// Resolves once the session is closed, for whatever reason.
@@ -974,20 +1017,24 @@ async fn write_loop<W: AsyncWrite + Unpin>(shared: &Shared, mut writer: W) -> io
 
 async fn keepalive_loop(shared: &Shared) -> io::Result<()> {
     let period = shared.config.keepalive;
+    let silence = shared.config.silence_limit();
     let mut tick = interval(period);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         let peer_path = {
             let mut st = shared.lock();
-            if st.last_recv.elapsed() > period * 2 {
+            if st.last_recv.elapsed() > silence {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "mux peer stopped answering pings",
                 ));
             }
+            let now = Instant::now();
             st.ping_seq += 1;
-            st.ping_sent = Some((st.ping_seq, Instant::now()));
+            let slot = (st.ping_seq as usize) % st.pings.len();
+            st.pings[slot] = Some((st.ping_seq, now));
+            st.unanswered_since.get_or_insert(now);
             let seq = st.ping_seq.to_be_bytes();
             frame::put(&mut st.control, FrameType::Ping, 0, &seq);
             st.peer_path

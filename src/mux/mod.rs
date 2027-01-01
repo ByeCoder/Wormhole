@@ -39,8 +39,11 @@ pub struct SessionConfig {
     /// Receive window per stream, in bytes.
     pub stream_window: u32,
     pub max_streams: usize,
-    /// Ping interval; a peer silent for twice this long is considered dead.
+    /// Ping interval; a peer silent for `idle_timeout` (twice `keepalive` when `None`) is
+    /// considered dead.
     pub keepalive: Duration,
+    /// Optional silence limit override before closing the session.
+    pub idle_timeout: Option<Duration>,
     /// Gather queued frames into larger writes (off: one frame per write).
     pub coalesce: bool,
     /// Datagram bytes (with frame headers) the session queues for sending; more are
@@ -56,10 +59,17 @@ impl SessionConfig {
             stream_window: mux.stream_window.min(u32::MAX as usize) as u32,
             max_streams: mux.max_streams,
             keepalive: mux.ping_interval,
+            idle_timeout: Some(mux.idle_timeout),
             coalesce: mux.coalesce,
             datagram_buffer: mux.datagram_buffer,
             datagram_queue: mux.datagram_queue,
         }
+    }
+
+    /// How long the peer may go without sending any frame before the session closes.
+    pub fn silence_limit(&self) -> Duration {
+        self.idle_timeout
+            .unwrap_or_else(|| self.keepalive.saturating_mul(2))
     }
 }
 

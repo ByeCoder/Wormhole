@@ -153,9 +153,28 @@ struct Setup {
     ws_mode: &'static str,
     /// `transport = "multi"`: its `tunnel.multi.transports`, as TOML list items.
     multi: &'static str,
+    /// The dialing side's `remote` is dead, and the other side is in `fallback_remotes`.
+    first_dead: bool,
+    /// `tunnel.auto_transports`; empty leaves it out.
+    auto_transports: &'static str,
 }
 
 impl Setup {
+    /// `auto` over these transports.
+    const fn auto(mode: &'static str, auto_transports: &'static str) -> Self {
+        Self {
+            auto_transports,
+            ..Self::tcp(mode).transport("auto").mux()
+        }
+    }
+
+    const fn first_dead(self) -> Self {
+        Self {
+            first_dead: true,
+            ..self
+        }
+    }
+
     const fn tcp(mode: &'static str) -> Self {
         Self {
             mode,
@@ -184,6 +203,8 @@ impl Setup {
             proxy_protocol: "",
             ws_mode: "",
             multi: "",
+            first_dead: false,
+            auto_transports: "",
         }
     }
 
@@ -444,11 +465,21 @@ impl Setup {
             },
             self.mux
         );
+        if !self.auto_transports.is_empty() {
+            // A key of [tunnel], so ahead of its tables.
+            options = format!("auto_transports = {}\n{options}", self.auto_transports);
+        }
         if self.mux_connections > 0 {
             options += &format!("connections = {}\n", self.mux_connections);
         }
         if self.stream_window > 0 {
             options += &format!("stream_window = {}\n", self.stream_window);
+        }
+        if self.first_dead {
+            // The connections come up one after another here, so all the flows of a test can
+            // be on the first: its queue has to hold their largest packets together (8 x 60
+            // KB), or some are dropped, as they should be.
+            options += "datagram_buffer = 1048576\n";
         }
         if self.max_streams > 0 {
             options += &format!("max_streams = {}\n", self.max_streams);
@@ -670,21 +701,26 @@ async fn start_via(
     target_port: u16,
     proxy: impl FnOnce(u16) -> (u16, Option<Proxy>),
 ) -> Tunnel {
-    // Auto also listens on the port after the tunnel's (WebSocket), and a multi tunnel's
-    // members take the ports after it.
+    // Auto also listens on the two ports after the tunnel's (WebSocket, QUIC, TLS), and a
+    // multi tunnel's members take the ports after it.
     let tunnel_port = free_ports(4);
     let (dial_port, proxy) = proxy(tunnel_port);
     let user_port = free_port();
     let mode = setup.mode;
+    let remote = if setup.first_dead {
+        format!(
+            "remote = \"127.0.0.1:{}\"\nfallback_remotes = [\"127.0.0.1:{dial_port}\"]",
+            free_port()
+        )
+    } else {
+        format!("remote = \"127.0.0.1:{dial_port}\"")
+    };
     let (entry_tunnel, exit_tunnel) = match mode {
         "reverse" => (
             format!("listen = \"127.0.0.1:{tunnel_port}\""),
-            format!("remote = \"127.0.0.1:{dial_port}\"\npool = 2"),
+            format!("{remote}\npool = 2"),
         ),
-        _ => (
-            format!("remote = \"127.0.0.1:{dial_port}\""),
-            format!("listen = \"127.0.0.1:{tunnel_port}\""),
-        ),
+        _ => (remote, format!("listen = \"127.0.0.1:{tunnel_port}\"")),
     };
     let entry_listens = mode == "reverse";
     let options = setup.tunnel_options(entry_listens);
@@ -1028,6 +1064,21 @@ tunnel_tests! {
     shadowtls_reverse_no_mux: Setup::shadowtls("reverse").no_mux();
     auto_reverse: Setup::tcp("reverse").transport("auto").mux();
     auto_direct: Setup::tcp("direct").transport("auto").mux();
+    tcpmux_reverse_second_address: Setup::tcp("reverse").transport("tcpmux").mux().first_dead();
+    ws_direct_second_address: Setup::ws("direct").first_dead();
+    wss_reverse_second_address: Setup::wss("reverse").first_dead();
+    kcp_direct_second_address: Setup::kcp("direct").first_dead();
+    quic_reverse_second_address: Setup::quic("reverse").first_dead();
+    grpc_direct_second_address: Setup::grpc("direct").first_dead();
+    xhttp_reverse_second_address: Setup::xhttp("reverse").first_dead();
+    shadowtls_direct_second_address: Setup::shadowtls("direct").first_dead();
+    dns_reverse_second_address: Setup::dns("reverse").first_dead();
+    auto_reverse_over_quic: Setup::auto("reverse", r#"["quic"]"#);
+    auto_direct_over_quic: Setup::auto("direct", r#"["quic"]"#);
+    auto_reverse_over_wss: Setup::auto("reverse", r#"["wss"]"#);
+    auto_direct_over_wss: Setup::auto("direct", r#"["wss"]"#);
+    auto_reverse_second_address: Setup::auto("reverse", r#"["wss", "tcpmux", "kcp", "ws", "quic"]"#).first_dead();
+    auto_direct_with_quic: Setup::auto("direct", r#"["tcpmux", "kcp", "ws", "quic"]"#);
     multi_reverse: Setup::tcp("reverse").multi(r#""tcp", "ws", "xhttp""#);
     multi_direct: Setup::tcp("direct").multi(r#""tcp", "ws", "xhttp""#);
     multi_wss_kcp_grpc_reverse: Setup::tcp("reverse").multi(r#""wss", "kcp", "grpc""#);

@@ -16,6 +16,7 @@
 //! kernel's TCP stack also sees the synthetic segments and answers unknown ones with
 //! RST, so each socket adds scoped firewall rules of its own (`firewall`, `docs/paqet.md`).
 
+pub mod ip_list;
 pub mod packet;
 
 #[cfg_attr(not(all(target_os = "linux", feature = "kcp")), allow(dead_code))]
@@ -26,3 +27,6 @@ pub(crate) mod raw;
 
 #[cfg(all(target_os = "linux", feature = "kcp"))]
 pub(crate) mod spoof;
+
+#[cfg(all(target_os = "linux", feature = "kcp"))]
+pub mod scan;

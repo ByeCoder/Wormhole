@@ -24,6 +24,7 @@ pub(crate) fn config() -> SessionConfig {
         stream_window: WINDOW,
         max_streams: 2048,
         keepalive: Duration::from_secs(5),
+        idle_timeout: None,
         coalesce: true,
         datagram_buffer: 256 * 1024,
         datagram_queue: 128,

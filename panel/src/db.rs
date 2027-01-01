@@ -233,6 +233,8 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE net_links ADD COLUMN wg_pub_a TEXT NOT NULL DEFAULT '';
      ALTER TABLE net_links ADD COLUMN wg_priv_b TEXT NOT NULL DEFAULT '';
      ALTER TABLE net_links ADD COLUMN wg_pub_b TEXT NOT NULL DEFAULT '';",
+    // 23: which tunnel is another's backup, from a second entry server (`crate::standby`).
+    "CREATE TABLE tunnel_standby (name TEXT PRIMARY KEY, main TEXT NOT NULL UNIQUE);",
 ];
 
 /// A shared handle to the database. SQLite calls are short, so one connection behind a

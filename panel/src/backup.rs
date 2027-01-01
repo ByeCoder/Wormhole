@@ -38,6 +38,7 @@ const TABLES: &[&str] = &[
     "schedules",
     "usage_quotas",
     "tunnel_meta",
+    "tunnel_standby",
 ];
 
 /// Settings a backup carries (the bot, its quiet hours and digest, automatic updates).
@@ -443,6 +444,7 @@ mod tests {
             .unwrap();
         crate::tunnel_meta::set_label(&db, "web", "وب آلمان").unwrap();
         crate::tunnel_meta::set_order(&db, &["web".into()]).unwrap();
+        crate::standby::link(&db, "web-2", "web").unwrap();
         let file = export(&db, "a long enough passphrase").unwrap();
         assert!(!String::from_utf8_lossy(&file).contains("bot-secret-token-1234"));
 
@@ -499,6 +501,10 @@ mod tests {
         let meta = crate::tunnel_meta::all(&fresh).unwrap();
         assert_eq!(meta["web"].label.as_deref(), Some("وب آلمان"));
         assert_eq!(meta["web"].position, Some(0));
+        assert_eq!(
+            crate::standby::backup_of(&fresh, "web").as_deref(),
+            Some("web-2")
+        );
     }
 
     #[test]

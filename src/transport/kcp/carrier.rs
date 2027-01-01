@@ -45,7 +45,10 @@ enum Kind {
     #[cfg(target_os = "linux")]
     Paqet(Arc<raw::RawSocket>),
     #[cfg(target_os = "linux")]
-    Spoof(Arc<spoof::SpoofSocket>),
+    Spoof {
+        socket: Arc<spoof::SpoofSocket>,
+        tcp: bool,
+    },
     #[cfg(target_os = "linux")]
     Icmp(Arc<icmp_raw::IcmpSocket>),
 }
@@ -248,11 +251,12 @@ impl PacketSocket {
     ) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
+            let tcp = params.send_proto.is_tcp();
             let addrs = spoof_addrs(&params, addr.port())?;
             let socket = Arc::new(spoof::SpoofSocket::listen(addr, buffer, dscp, addrs)?);
             let local = socket.local_addr();
             Ok(Self {
-                kind: Kind::Spoof(socket),
+                kind: Kind::Spoof { socket, tcp },
                 local,
                 peer: None,
             })
@@ -273,13 +277,15 @@ impl PacketSocket {
     ) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
+            let tcp = params.send_proto.is_tcp();
             let addrs = spoof_addrs(&params, peer.port())?;
             let socket = Arc::new(spoof::SpoofSocket::dial(peer, buffer, dscp, addrs)?);
             let local = socket.local_addr();
+            let canonical_peer = socket.peer_addr();
             Ok(Self {
-                kind: Kind::Spoof(socket),
+                kind: Kind::Spoof { socket, tcp },
                 local,
-                peer: Some(peer),
+                peer: Some(canonical_peer),
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -306,7 +312,7 @@ impl PacketSocket {
             #[cfg(target_os = "linux")]
             Kind::Paqet(_) => true,
             #[cfg(target_os = "linux")]
-            Kind::Spoof(_) => true,
+            Kind::Spoof { tcp, .. } => *tcp,
             // ICMP's IP + echo header is 28 bytes, as a UDP packet's is, so it is metered
             // on the plain counters.
             #[cfg(target_os = "linux")]
@@ -330,7 +336,7 @@ impl PacketSocket {
             #[cfg(target_os = "linux")]
             Kind::Paqet(socket) => socket.recv(buf).await.map(|(len, _)| len),
             #[cfg(target_os = "linux")]
-            Kind::Spoof(socket) => socket.recv(buf).await.map(|(len, _)| len),
+            Kind::Spoof { socket, .. } => socket.recv(buf).await.map(|(len, _)| len),
             #[cfg(target_os = "linux")]
             Kind::Icmp(socket) => socket.recv(buf).await.map(|(len, _)| len),
         }
@@ -354,7 +360,7 @@ impl PacketSocket {
             #[cfg(target_os = "linux")]
             Kind::Paqet(socket) => socket.recv(buf).await,
             #[cfg(target_os = "linux")]
-            Kind::Spoof(socket) => socket.recv(buf).await,
+            Kind::Spoof { socket, .. } => socket.recv(buf).await,
             #[cfg(target_os = "linux")]
             Kind::Icmp(socket) => socket.recv(buf).await,
         }
@@ -440,7 +446,7 @@ impl PacketSocket {
             #[cfg(target_os = "linux")]
             Kind::Paqet(socket) => socket.try_send(payload, _scratch),
             #[cfg(target_os = "linux")]
-            Kind::Spoof(socket) => socket.try_send_to(payload, None, _scratch),
+            Kind::Spoof { socket, .. } => socket.try_send_to(payload, None, _scratch),
             #[cfg(target_os = "linux")]
             Kind::Icmp(socket) => socket.try_send(payload, _scratch),
         }
@@ -464,7 +470,7 @@ impl PacketSocket {
             #[cfg(target_os = "linux")]
             Kind::Paqet(socket) => socket.try_send_to(payload, peer, _scratch),
             #[cfg(target_os = "linux")]
-            Kind::Spoof(socket) => {
+            Kind::Spoof { socket, .. } => {
                 let flow = match peer {
                     SocketAddr::V4(v4) => Some(v4),
                     SocketAddr::V6(_) => None,
@@ -540,18 +546,30 @@ fn send_mmsg(socket: &UdpSocket, data: &[u8], lens: &[usize], peer: Option<Socke
 /// source port defaults to the tunnel's real port; `peer_real` is filled by the dialer
 /// from the dialed address, so a placeholder is fine there.
 #[cfg(target_os = "linux")]
-fn spoof_addrs(params: &SpoofParams, real_port: u16) -> io::Result<spoof::SpoofAddrs> {
-    if params.sources.is_empty() {
+fn spoof_addrs(params: &SpoofParams, default_port: u16) -> io::Result<spoof::SpoofAddrs> {
+    let Some(sources) = params.sources.clone() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "spoof needs at least one source address",
+            params
+                .error
+                .clone()
+                .unwrap_or_else(|| "spoof needs at least one source address".into()),
         ));
+    };
+    if let Some(err) = &params.error {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, err.clone()));
     }
+    let recv_port = params.recv_port.unwrap_or(default_port);
+    let peer_port = params.peer_port.unwrap_or(default_port);
     Ok(spoof::SpoofAddrs {
-        sources: params.sources.clone(),
-        peer_spoof: params.peer,
+        sources,
+        peer_spoof: params.peer.clone(),
         peer_real: params.peer_real.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
-        src_port: params.port.unwrap_or(real_port),
+        peer_port,
+        recv_port,
+        src_port: params.port.unwrap_or(recv_port),
+        send_proto: params.send_proto,
+        recv_proto: params.recv_proto,
     })
 }
 

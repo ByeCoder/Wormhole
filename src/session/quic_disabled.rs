@@ -7,6 +7,7 @@ use std::io;
 use bytes::Bytes;
 
 use crate::mux::ResetReason;
+use crate::session::Via;
 
 pub enum QuicSession {}
 
@@ -14,6 +15,18 @@ pub enum QuicSession {}
 pub enum QuicStream {}
 
 impl QuicSession {
+    pub fn set_via(&self, _: Via) {
+        match *self {}
+    }
+
+    pub fn via(&self) -> Option<&Via> {
+        match *self {}
+    }
+
+    pub fn closed_locally(&self) -> bool {
+        match *self {}
+    }
+
     pub fn transport(&self) -> Option<&'static str> {
         match *self {}
     }

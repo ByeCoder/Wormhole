@@ -44,12 +44,12 @@ personal access token before running the script: it is used only to lift that li
 Other ways to install:
 
 ```bash
-wormhole-manager install --version v1.4.0                       # a specific release
-wormhole-manager install --file ./wormhole-v1.4.0-x86_64-linux.tar.gz   # without GitHub (offline.md)
+wormhole-manager install --version v1.5.0                       # a specific release
+wormhole-manager install --file ./wormhole-v1.5.0-x86_64-linux.tar.gz   # without GitHub (offline.md)
 wormhole-manager install --binary ./wormhole                    # a binary you built yourself
 ```
 
-When a server cannot reach GitHub at all, copy the release archive (`wormhole-v1.4.0-*-linux.tar.gz`
+When a server cannot reach GitHub at all, copy the release archive (`wormhole-v1.5.0-*-linux.tar.gz`
 with its `.sha256` and `.sig`) to it and pass `--file`; see [Without GitHub](offline.md).
 
 ## The usual path

@@ -29,10 +29,15 @@ pub fn normalize(kind: TransportKind) -> TransportKind {
 }
 
 /// Sessions to keep over each member when the tunnel wants `total` (`mux.connections`):
-/// the total shared out, rounded up, and at least one each, so a multi tunnel keeps about
-/// as many sessions as a plain one.
+/// the total shared out, rounded up, and at least two per member whenever `total >= 2`, so
+/// every active transport keeps parallel congestion windows and a spare during rotation to
+/// grow aggregate bandwidth.
 pub fn connections_each(total: usize, members: usize) -> usize {
-    total.div_ceil(members.max(1)).max(1)
+    if total <= 1 {
+        1
+    } else {
+        total.div_ceil(members.max(1)).max(2)
+    }
 }
 
 /// The port of `addr` (`host:port`, `[v6]:port`).
@@ -105,11 +110,16 @@ impl Config {
         t.mux.ping_interval_secs.get_or_insert(ping);
         t.transport = kind;
         t.multi = None;
+        t.multi_member = true;
+        t.auto_transports = None;
         t.separate_download = false;
         t.download_remote = None;
         t.download_listen = None;
         t.download_transport = None;
         t.fallback_remotes.clear();
+        if !crate::config::is_tcp_transport(kind) {
+            t.sockopt = None;
+        }
         if self.is_acceptor() {
             t.listen = Some(addr.to_owned());
         } else {
@@ -181,6 +191,12 @@ impl Config {
         if self.tunnel.mux.spread.is_some() {
             bail!("tunnel.mux.spread is for transport = \"auto\"; multi always spreads over its transports");
         }
+        if self.tunnel.auto_transports.is_some() {
+            bail!("tunnel.auto_transports is only used with transport = \"auto\"");
+        }
+        if !self.tunnel.fallback_remotes.is_empty() {
+            bail!("tunnel.fallback_remotes cannot be used with transport = \"multi\"");
+        }
         if self.tunnel.separate_download
             || self.tunnel.download_remote.is_some()
             || self.tunnel.download_listen.is_some()
@@ -221,6 +237,11 @@ impl Config {
                 self.tunnel.dns.is_some(),
                 |k| k == TransportKind::Dns,
                 "dns",
+            ),
+            (
+                self.tunnel.sockopt.is_some(),
+                crate::config::is_tcp_transport,
+                "sockopt",
             ),
         ] {
             if present && !used(reads) {
@@ -266,8 +287,10 @@ mod tests {
 
     #[test]
     fn members_share_the_connections_and_take_the_next_ports() {
+        assert_eq!(connections_each(4, 4), 2);
         assert_eq!(connections_each(4, 3), 2);
         assert_eq!(connections_each(4, 2), 2);
+        assert_eq!(connections_each(8, 3), 3);
         assert_eq!(connections_each(1, 3), 1);
         assert_eq!(ports(443, 3, &[]).unwrap(), vec![443, 444, 445]);
         assert_eq!(ports(443, 2, &[80, 8443]).unwrap(), vec![80, 8443]);

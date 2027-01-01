@@ -13,6 +13,7 @@ use wormhole_panel::db::Db;
 use wormhole_panel::hub::{Hub, LOCAL};
 use wormhole_panel::manage::Processes;
 use wormhole_panel::pair::{self, PairRequest};
+use wormhole_panel::standby::{self, AddRequest};
 use wormhole_panel::wire::ForwardInfo;
 
 /// The `wormhole` program, next to the test programs (built by `cargo build -p wormhole`).
@@ -73,6 +74,21 @@ async fn finished(hub: &Hub, id: &str) -> wormhole_panel::pair::Op {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("the operation did not finish");
+}
+
+/// Waits until the panel has heard from both servers that they have this tunnel.
+async fn seen_on_both(hub: &Hub, name: &str) {
+    for _ in 0..100 {
+        let on = hub.snapshot().unwrap();
+        let sides = on
+            .iter()
+            .filter(|s| s.tunnels.iter().any(|t| t.info.name == name));
+        if sides.count() == 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{name} is not on two servers");
 }
 
 fn files(dir: &Path) -> Vec<String> {
@@ -441,4 +457,121 @@ async fn a_tunnel_moves_to_another_server_and_a_move_that_fails_changes_nothing(
     assert!(b_dir.join("moving.toml").exists(), "b was never touched");
     // b still has the token the panel's side had before: the pair works again
     assert!(through(front, b"back on b").await);
+}
+
+/// A tunnel gets a backup from a second entry server. Both entry sides are on this one
+/// machine here and want the same user port, so the main tunnel is stopped (as if its server
+/// was gone) while the backup carries the traffic.
+#[tokio::test]
+async fn a_backup_server_takes_over_follows_the_ports_and_goes_with_its_tunnel() {
+    let Some(binary) = wormhole_binary() else {
+        eprintln!("skipped: build the wormhole program first (cargo build -p wormhole)");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let local_dir = root.path().join("local");
+    std::fs::create_dir_all(&local_dir).unwrap();
+    let db = Db::in_memory().unwrap();
+    let hub = Hub::with_options(
+        db.clone(),
+        local_dir.clone(),
+        Arc::new(Processes::new(&local_dir, &binary)),
+        Duration::from_secs(8),
+        None,
+        None,
+    );
+    tokio::spawn(hub.clone().run_local());
+    let acceptor = wormhole::link::Acceptor::bind("127.0.0.1:0", &hub.link_token().unwrap())
+        .await
+        .unwrap();
+    let addr = acceptor.local_addr().unwrap().to_string();
+    tokio::spawn(hub.clone().serve_agents(acceptor));
+    let (exit, exit_dir) = join_agent(&hub, &addr, root.path(), "exit", &binary).await;
+    let (second, second_dir) = join_agent(&hub, &addr, root.path(), "second", &binary).await;
+
+    let target = echo_server().await;
+    let (listen, front) = (free_port(), free_port());
+    let request = |front: u16| PairRequest {
+        name: "main".into(),
+        entry: LOCAL.into(),
+        exit: exit.clone(),
+        mode: "reverse".into(),
+        transport: "tcpmux".into(),
+        listen: format!("127.0.0.1:{listen}"),
+        dial: format!("127.0.0.1:{listen}"),
+        forwards: vec![ForwardInfo {
+            listen: format!("127.0.0.1:{front}"),
+            target: format!("127.0.0.1:{target}"),
+            protocol: "tcp".into(),
+        }],
+        ..Default::default()
+    };
+    let add = |entry: &str, port: u16| AddRequest {
+        main: "main".into(),
+        name: "spare".into(),
+        entry: entry.into(),
+        dial: "127.0.0.1".into(),
+        port,
+    };
+    let done = |op: pair::Op| assert_eq!(op.state, "done", "{op:?}");
+    let ports = |dir: &Path| std::fs::read_to_string(dir.join("spare.toml")).unwrap();
+
+    done(finished(&hub, &pair::create(&hub, request(front)).unwrap()).await);
+    assert!(through(front, b"through the main one").await);
+
+    // ---- what cannot be a backup server ----
+    for (entry, why) in [
+        (LOCAL, "backup_same_entry"),
+        (exit.as_str(), "same_server"),
+        ("nobody", "offline:nobody"),
+    ] {
+        let e = standby::add(&hub, &add(entry, free_port())).await;
+        assert_eq!(e.unwrap_err().to_string(), why);
+    }
+
+    // ---- a backup that cannot be made leaves the main tunnel as it was ----
+    let op = standby::add(&hub, &add(&second, free_port()))
+        .await
+        .unwrap();
+    let failed = finished(&hub, &op).await;
+    assert_eq!(failed.state, "failed", "the user port is taken: {failed:?}");
+    assert_eq!(failed.undone, Some(true));
+    assert!(standby::all(&db).unwrap().is_empty());
+    assert!(files(&second_dir).is_empty());
+    assert!(through(front, b"still through the main one").await);
+
+    // ---- the main one stops, and the backup carries the same port ----
+    done(finished(&hub, &pair::control(&hub, "main", "stop").unwrap()).await);
+    let op = standby::add(&hub, &add(&second, free_port()))
+        .await
+        .unwrap();
+    done(finished(&hub, &op).await);
+    seen_on_both(&hub, "spare").await;
+    assert_eq!(standby::backup_of(&db, "main").as_deref(), Some("spare"));
+    assert!(through(front, b"through the backup").await);
+    let again = standby::add(&hub, &add(&second, free_port())).await;
+    assert_eq!(again.unwrap_err().to_string(), "has_backup");
+
+    // ---- an edit of the main tunnel's ports is made on the backup too ----
+    // (Here the main one holds the new port on the same machine, so it cannot be: the edit
+    // stands, and the backup keeps what it had.)
+    let new_front = free_port();
+    let edited = finished(&hub, &pair::edit(&hub, request(new_front)).unwrap()).await;
+    done(edited.clone());
+    let step = edited.steps.last().unwrap();
+    assert_eq!((step.id.as_str(), step.state), ("backup_ports", "fail"));
+    assert!(ports(&second_dir).contains(&format!("127.0.0.1:{front}")));
+    assert!(through(front, b"the backup is as it was").await);
+    // With the port free it can be done again.
+    done(finished(&hub, &pair::control(&hub, "main", "stop").unwrap()).await);
+    done(finished(&hub, &standby::sync(&hub, "main").unwrap()).await);
+    assert!(ports(&second_dir).contains(&format!("127.0.0.1:{new_front}")));
+    assert!(through(new_front, b"the backup has the new port").await);
+
+    // ---- deleted together ----
+    done(finished(&hub, &pair::delete(&hub, "main").unwrap()).await);
+    assert!(standby::all(&db).unwrap().is_empty());
+    for dir in [&local_dir, &exit_dir, &second_dir] {
+        assert!(files(dir).is_empty(), "{:?}", files(dir));
+    }
 }

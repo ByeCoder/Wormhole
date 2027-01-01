@@ -259,9 +259,10 @@ servers. Good to know:
    packet** (`obfs`, see [Transports](transports.md#obfs)); both servers need Wormhole 1.0.0 or newer
    for it.
 3. **Address:** the port the accepting side listens on and its address as the other side
-   reaches it. With *smart* (`auto`, 1.3.0+), you can add up to four addresses in priority order
-   (IPv6, IPv4, and any private network link between the two servers) so the tunnel fails over and
-   comes back by itself ([details](transports.md#more-than-one-address)). On single-connection
+   reaches it. **Add a backup address** makes it a list of up to four ordered addresses
+   (IPv6, IPv4, and any private network link between the two servers) on `smart` (1.3.0+) and any
+   multiplexed transport (1.5.0+) so the tunnel fails over and comes back by itself
+   ([details](transports.md#more-than-one-address)). On single-connection
    transports (1.4.0+), you can tick **Use separate download** to split uplink and downlink across
    two paired connections — with an optional separate download address, port and transport
    ([details](transports.md#separate-download)). For `ws`/`wss`, the path
@@ -291,6 +292,35 @@ a **speed test**, or **delete** it (both sides).
 
 The panel never keeps a tunnel's token: it makes one, sends it to the two servers over the link
 and forgets it. So *a new token* cannot be undone if it fails half way; run it again.
+
+### A backup server
+
+A tunnel can have a **backup server**: a second entry server to the same exit. If the first one goes
+away (switched off, blocked, its data center down), users can come in at the second. It needs a third
+connected server, best in another data center.
+
+- **In the wizard:** *Add a backup server*, under the two servers. It is made right after the tunnel.
+  If it cannot be made, the tunnel stays and the wizard says why.
+- **On a tunnel you have:** open it, then *Backup server*, *Add a backup server*. The address, the port
+  and the name are filled in; you can change them.
+
+The backup is a tunnel of its own, with the same user ports, targets and connection settings, and its
+own token (but not the first server's network interface and firewall mark, which are that server's
+own). It is **connected all the time**, so there is nothing to start when it is needed. It is under
+its main tunnel in the list, and:
+
+- changing the main tunnel's user ports changes them on the backup too. If the backup's server is offline
+  then, the page says that the ports differ and has a button to make them the same;
+- *Make the backup the main one* swaps the two; *Separate* makes them two ordinary tunnels;
+- deleting the main tunnel deletes its backup with it;
+- when the tunnel goes down, the [Telegram](telegram.md) message says whether the backup is ready, and
+  its address.
+
+**What it does not do:** it does not move your users. Their app has to know both addresses, for example
+as two servers in their subscription, or a domain name that you point at the other server. Connections
+that are open when a server goes away are lost, and the app connects again. Open the same ports in the
+backup server's firewall as on the first one, and the port of the tunnel itself, which the panel shows.
+If the *exit* server goes away, both tunnels are down.
 
 ### Benchmark: which transport gets through best
 
@@ -360,8 +390,8 @@ hours. Both servers need this release (`POST /api/bench`, `GET /api/bench?id=`,
   level or text, with *Follow*. The *Events* tab lists a server going offline or back, a tunnel
   losing its connection or getting it back.
 - **Speed test:** on a tunnel's page. The entry server measures download, upload and UDP
-  through the tunnel ([Speed test](speedtest.md)); it uses the tunnel for the
-  seconds you choose.
+  through the tunnel ([Speed test](speedtest.md)); it fills the tunnel for about
+  40 seconds.
 - **Settings:** the password, one-time login links, the sessions (each device, its address,
   when it was last used, and *Revoke*), the backup, and the appearance.
 
@@ -462,7 +492,7 @@ themselves; that is the price of having no service manager.
 
 ## Updating
 
-When a newer release is out, a notice appears in the top bar (*Wormhole 1.4.0 is out*), and
+When a newer release is out, a notice appears in the top bar (*Wormhole 1.5.0 is out*), and
 *Settings*, *Updates* shows it with the release notes. **The panel never updates by itself**:
 it looks (once a day, or *Check now*), and updating is your button.
 
@@ -501,7 +531,7 @@ for another of the same release. The public key is built into `wormhole-panel` a
 file whose signature does not verify is never run, and is deleted. The checksum alone would only
 prove the download was not damaged: it comes from the same place as the file.
 
-To check a download by hand: `wormhole-panel release-verify wormhole-v1.4.0-x86_64-linux.tar.gz`
+To check a download by hand: `wormhole-panel release-verify wormhole-v1.5.0-x86_64-linux.tar.gz`
 (with its `.sha256` and `.sig` beside it). To pin a key of your own (a fork), set
 `release_key = "HEX"` in `panel.toml` (and in `agent.toml` for agents), and `release_api =
 "https://api.github.com/repos/OWNER/REPO"` to look somewhere else.
@@ -509,7 +539,7 @@ To check a download by hand: `wormhole-panel release-verify wormhole-v1.4.0-x86_
 ### If the panel cannot reach GitHub
 
 The panel needs to reach `api.github.com` and GitHub's download addresses to find and fetch a
-release automatically. When it cannot, copy the release archive (`wormhole-v1.4.0-*-linux.tar.gz`
+release automatically. When it cannot, copy the release archive (`wormhole-v1.5.0-*-linux.tar.gz`
 with `.sha256` and `.sig`) to the panel server and run `wormhole-manager update --file ...`: it
 updates the panel and places the verified release into `/var/lib/wormhole-panel/updates/` so the
 panel can still push updates to all its other servers over their existing agent links. Full guide:

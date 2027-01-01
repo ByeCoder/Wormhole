@@ -493,7 +493,8 @@ impl Stats {
                     .map_or(1, |m| m.transports.len());
                 (crate::multi::connections_each(mux.connections, n) * n) as u64
             } else if mux.spread && config.tunnel.transport == crate::config::TransportKind::Auto {
-                (crate::auto::spread_connections(mux.connections) * crate::auto::KINDS.len()) as u64
+                let n = config.auto_transports().len();
+                (crate::auto::spread_connections(mux.connections, n) * n) as u64
             } else {
                 mux.connections as u64
             }

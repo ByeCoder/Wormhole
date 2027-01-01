@@ -65,6 +65,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/tunnels/label", post(label_tunnel))
         .route("/api/tunnels/order", post(order_tunnels))
         .route("/api/tunnels/delete", post(tunnel_delete))
+        .route("/api/tunnels/backup/add", post(backup_add))
+        .route("/api/tunnels/backup", post(backup_change))
         .route("/api/op", get(op_status))
         .route("/api/ports", get(server_ports))
         .route("/api/tunnel", get(tunnel_spec))
@@ -75,6 +77,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/bench/stop", post(bench_stop))
         .route("/api/bench/last", get(bench_last))
         .route("/api/tunnels/speedtest", post(tunnel_speedtest))
+        .route("/api/tunnels/reach", post(tunnel_reach))
         .route("/api/tunnels/cert", post(tunnel_cert))
         .route("/api/tunnels/speedtest/start", post(tunnel_speedtest_start))
         .route("/api/tunnels/speedtest/poll", post(tunnel_speedtest_poll))
@@ -469,6 +472,8 @@ async fn servers(State(state): State<AppState>, headers: HeaderMap) -> Response 
                 "agents": state.agent_port.is_some(),
                 // The names tunnels are shown by and their places, by tunnel name.
                 "tunnel_meta": crate::tunnel_meta::all(&state.db).unwrap_or_default(),
+                // Each backup tunnel's main one (`crate::standby`).
+                "tunnel_backups": crate::standby::all(&state.db).unwrap_or_default(),
             }),
         ),
         Err(e) => internal(e),
@@ -1312,8 +1317,18 @@ fn pair_error(e: anyhow::Error) -> Response {
         | "bad_download_transport"
         | "separate_needs_listen"
         | "bad_download_listen"
-        | "direct_download_tcp_only" => error(StatusCode::BAD_REQUEST, &code),
-        "busy" => error(StatusCode::CONFLICT, "busy"),
+        | "direct_download_tcp_only"
+        | "bad_sockopt"
+        | "bad_smart"
+        | "bad_port" => error(StatusCode::BAD_REQUEST, &code),
+        _ if code.starts_with("spoof_") => error(StatusCode::BAD_REQUEST, &code),
+        "busy"
+        | "has_backup"
+        | "backup_of_backup"
+        | "backup_same_entry"
+        | "backup_unsupported"
+        | "no_backup" => error(StatusCode::CONFLICT, &code),
+        "no_such_tunnel" => error(StatusCode::NOT_FOUND, "no_such_tunnel"),
         // `old_agent:`, and the ones that name what needs the newer version
         // (`old_agent_enc:`, `old_agent_limits:`, ...): the page says which server to update.
         _ if code.starts_with("old_agent") => error(StatusCode::CONFLICT, &code),
@@ -1445,6 +1460,70 @@ async fn tunnel_delete(
                 &format!("deleted tunnel {}", body.name),
             );
             reply(StatusCode::ACCEPTED, json!({ "op": op }))
+        }
+        Err(e) => pair_error(e),
+    }
+}
+
+/// Gives a tunnel a backup server: a second tunnel to the same exit from another entry.
+async fn backup_add(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Json(body): Json<crate::standby::AddRequest>,
+) -> Response {
+    let me = match authenticate(&state, &headers, true) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match crate::standby::add(&state.hub, &body).await {
+        Ok(op) => {
+            audit(
+                &state,
+                &format!("session {}", me.id),
+                &ip_of(&peer),
+                &format!("made tunnel {}, the backup of {}", body.name, body.main),
+            );
+            reply(StatusCode::ACCEPTED, json!({ "op": op }))
+        }
+        Err(e) => pair_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct StandbyBody {
+    /// The main tunnel.
+    name: String,
+    /// `swap` (the backup becomes the main one), `unlink` (two tunnels of their own from
+    /// now on) or `sync` (the backup gets the main tunnel's ports again; an operation).
+    action: String,
+}
+
+async fn backup_change(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Json(body): Json<StandbyBody>,
+) -> Response {
+    let me = match authenticate(&state, &headers, true) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let done = match body.action.as_str() {
+        "swap" => crate::standby::swap(&state.db, &body.name).map(|()| json!({})),
+        "unlink" => crate::standby::forget(&state.db, &body.name).map(|()| json!({})),
+        "sync" => crate::standby::sync(&state.hub, &body.name).map(|op| json!({ "op": op })),
+        _ => return error(StatusCode::BAD_REQUEST, "bad_action"),
+    };
+    match done {
+        Ok(answer) => {
+            audit(
+                &state,
+                &format!("session {}", me.id),
+                &ip_of(&peer),
+                &format!("{} the backup of tunnel {}", body.action, body.name),
+            );
+            reply(StatusCode::OK, answer)
         }
         Err(e) => pair_error(e),
     }
@@ -1707,6 +1786,9 @@ struct SpeedBody {
     udp: Option<bool>,
 }
 
+/// Seconds each way of a speed test that does not say.
+const SPEED_SECONDS: u32 = 15;
+
 async fn tunnel_speedtest(
     State(state): State<AppState>,
     peer: Peer,
@@ -1726,8 +1808,9 @@ async fn tunnel_speedtest(
     match pair::speedtest(
         &state.hub,
         &body.name,
-        body.seconds.unwrap_or(10),
-        body.streams.unwrap_or(4),
+        body.seconds.unwrap_or(SPEED_SECONDS),
+        body.streams
+            .unwrap_or(wormhole::speedtest::MAX_STREAMS as u32),
         body.udp.unwrap_or(true),
     )
     .await
@@ -1763,8 +1846,9 @@ async fn tunnel_speedtest_start(
     match pair::speedtest_start(
         &state.hub,
         &body.name,
-        body.seconds.unwrap_or(10),
-        body.streams.unwrap_or(4),
+        body.seconds.unwrap_or(SPEED_SECONDS),
+        body.streams
+            .unwrap_or(wormhole::speedtest::MAX_STREAMS as u32),
         body.udp.unwrap_or(true),
     )
     .await
@@ -1814,6 +1898,33 @@ async fn tunnel_cert(
             json!({ "ok": r.ok, "error": r.error, "cert": r.cert, "key": r.key }),
         ),
         Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReachBody {
+    name: String,
+    host: String,
+    port: u16,
+}
+
+/// Whether a tunnel's entry side reaches an address: the one a direct download comes from.
+async fn tunnel_reach(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ReachBody>,
+) -> Response {
+    if let Err(r) = authenticate(&state, &headers, true) {
+        return r;
+    }
+    match pair::reach(&state.hub, &body.name, &body.host, body.port).await {
+        Ok(r) => reply(StatusCode::OK, json!(r)),
+        Err(e) => match format!("{e:#}").as_str() {
+            "no_such_tunnel" => error(StatusCode::NOT_FOUND, "no_such_tunnel"),
+            "bad_name" => error(StatusCode::BAD_REQUEST, "bad_name"),
+            "old_agent" => error(StatusCode::CONFLICT, "old_agent"),
+            _ => error(StatusCode::NOT_FOUND, "server_offline"),
+        },
     }
 }
 
