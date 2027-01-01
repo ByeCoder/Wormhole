@@ -554,7 +554,7 @@ mod tests {
             Side::Client,
             cfg.clone(),
         )));
-        let peer2 = MuxSession::new(b2, Side::Server, cfg);
+        let peer2 = std::sync::Arc::new(MuxSession::new(b2, Side::Server, cfg));
 
         let pool = std::sync::Arc::new(SessionPool::default());
         pool.add(s1);
@@ -575,8 +575,9 @@ mod tests {
         });
 
         // Session 2 receives the replayed request intact and answers with video bytes.
+        let peer2_task = peer2.clone();
         tokio::spawn(async move {
-            let (stream, syn) = peer2.accept().await.unwrap();
+            let (stream, syn) = peer2_task.accept().await.unwrap();
             assert_eq!(&syn[..], b"instagram-reel");
             let req = stream.recv().await.unwrap().unwrap();
             assert_eq!(&req[..], b"GET /reel/123 HTTP/1.1\r\n\r\n");
